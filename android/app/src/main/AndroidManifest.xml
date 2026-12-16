@@ -4,6 +4,7 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
     <uses-feature android:name="android.hardware.camera" android:required="false"/>
     <application android:label="AirCloudies" android:theme="@style/AppTheme" android:allowBackup="false" android:usesCleartextTraffic="false">
+        <activity android:name=".LoginActivity" android:exported="false" android:screenOrientation="portrait"/>
         <activity android:name=".ProVideoActivity" android:screenOrientation="portrait" android:exported="false"/>
         <activity android:name=".ProCameraActivity" android:screenOrientation="portrait" android:exported="false"/>
         <activity android:name=".CameraActivity" android:screenOrientation="fullSensor" android:configChanges="orientation|screenSize|keyboardHidden" android:exported="false"/>

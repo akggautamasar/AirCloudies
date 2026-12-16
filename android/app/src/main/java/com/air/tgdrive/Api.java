@@ -12,10 +12,12 @@ import java.security.KeyStore;
 import javax.crypto.*;
 import javax.crypto.spec.GCMParameterSpec;
 final class Api {
-    final Context ctx; final SharedPreferences prefs;
-    Api(Context c){ctx=c.getApplicationContext(); prefs=ctx.getSharedPreferences("connection",0);}
-    boolean configured(){return !prefs.getString("url", "").isEmpty() && prefs.contains("key");}
-    String url(){return prefs.getString("url", "");}
+    final Context ctx; final SharedPreferences prefs; private String savedUrl,savedKey,savedIv;
+    Api(Context c){ctx=c.getApplicationContext(); prefs=ctx.getSharedPreferences("connection",0); reload();}
+    void reload(){savedUrl=prefs.getString("url","");savedKey=prefs.getString("key","");savedIv=prefs.getString("iv","");}
+    boolean configured(){return !savedUrl.isEmpty()&&!savedKey.isEmpty();}
+    String url(){return savedUrl;}
+    void clear(){prefs.edit().clear().commit();reload();}
     javax.crypto.SecretKey secret() throws Exception {
         KeyStore ks=KeyStore.getInstance("AndroidKeyStore"); ks.load(null);
         if(!ks.containsAlias("air-access")) {
@@ -28,7 +30,7 @@ final class Api {
         URI u=new URI(url.trim()); if(!"https".equals(u.getScheme())||u.getHost()==null||u.getUserInfo()!=null||u.getQuery()!=null||u.getFragment()!=null)throw new IOException("Use an HTTPS server URL");
         if(key.length()<32) throw new IOException("Access key must be at least 32 characters");
         Cipher c=Cipher.getInstance("AES/GCM/NoPadding"); c.init(Cipher.ENCRYPT_MODE,secret());
-        prefs.edit().putString("url",url.trim().replaceAll("/+$", "")).putString("key",Base64.encodeToString(c.doFinal(key.getBytes(StandardCharsets.UTF_8)),Base64.NO_WRAP)).putString("iv",Base64.encodeToString(c.getIV(),Base64.NO_WRAP)).apply();
+        prefs.edit().putString("url",url.trim().replaceAll("/+$", "")).putString("key",Base64.encodeToString(c.doFinal(key.getBytes(StandardCharsets.UTF_8)),Base64.NO_WRAP)).putString("iv",Base64.encodeToString(c.getIV(),Base64.NO_WRAP)).commit();reload();
     }
     void pair(String link)throws Exception {
         URI u=new URI(link.trim());
@@ -37,10 +39,14 @@ final class Api {
         HttpURLConnection c=(HttpURLConnection)new URL(base+"/pair").openConnection();
         try{c.setInstanceFollowRedirects(false);c.setConnectTimeout(20000);c.setReadTimeout(30000);c.setRequestMethod("POST");c.setDoOutput(true);c.setRequestProperty("Content-Type","application/json");try(OutputStream out=c.getOutputStream()){out.write(obj("code",u.getFragment()).toString().getBytes(StandardCharsets.UTF_8));}ensure(c);JSONObject response=new JSONObject(read(c.getInputStream()));configure(base,response.getString("key"));}finally{c.disconnect();}
     }
-    String key()throws Exception { Cipher c=Cipher.getInstance("AES/GCM/NoPadding"); c.init(Cipher.DECRYPT_MODE,secret(),new GCMParameterSpec(128,Base64.decode(prefs.getString("iv",""),Base64.NO_WRAP))); return new String(c.doFinal(Base64.decode(prefs.getString("key",""),Base64.NO_WRAP)),StandardCharsets.UTF_8); }
+    String key()throws Exception { Cipher c=Cipher.getInstance("AES/GCM/NoPadding"); c.init(Cipher.DECRYPT_MODE,secret(),new GCMParameterSpec(128,Base64.decode(savedIv,Base64.NO_WRAP))); return new String(c.doFinal(Base64.decode(savedKey,Base64.NO_WRAP)),StandardCharsets.UTF_8); }
     HttpURLConnection connect(String method,String path)throws Exception {
         if(!configured())throw new IOException("Configure server in AirCloudies first");
         HttpURLConnection c=(HttpURLConnection)new URL(url()+path).openConnection(); c.setInstanceFollowRedirects(false); c.setRequestMethod(method); c.setConnectTimeout(20000); c.setReadTimeout(30000); c.setRequestProperty("Authorization","Bearer "+key()); return c;
+    }
+    static JSONObject loginRequest(String base,String method,String path,String token,JSONObject body)throws Exception {
+        URI u=new URI(base);if(!"https".equals(u.getScheme())||u.getHost()==null||u.getUserInfo()!=null||u.getQuery()!=null||u.getFragment()!=null)throw new IOException("HTTPS server required");
+        HttpURLConnection c=(HttpURLConnection)new URL(base+path).openConnection();try{c.setInstanceFollowRedirects(false);c.setConnectTimeout(20000);c.setReadTimeout(30000);c.setRequestMethod(method);if(token!=null)c.setRequestProperty("Authorization","Bearer "+token);if(body!=null){c.setDoOutput(true);c.setRequestProperty("Content-Type","application/json");try(OutputStream out=c.getOutputStream()){out.write(body.toString().getBytes(StandardCharsets.UTF_8));}}ensure(c);return new JSONObject(read(c.getInputStream()));}finally{c.disconnect();}
     }
     static JSONObject obj(String... pairs)throws JSONException {JSONObject j=new JSONObject(); for(int i=0;i<pairs.length;i+=2)j.put(pairs[i],pairs[i+1]); return j;}
     static void copy(InputStream in,OutputStream out)throws IOException {byte[] b=new byte[65536]; int n; while((n=in.read(b))!=-1)out.write(b,0,n);}

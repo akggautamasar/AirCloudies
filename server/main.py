@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import shutil
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from fastapi import FastAPI, HTTPException, Request, Depends
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -24,26 +25,63 @@ if 'captured_at' not in {r[1] for r in DB.execute('PRAGMA table_info(files)')}:
     DB.execute('ALTER TABLE files ADD COLUMN captured_at TEXT'); DB.commit()
 DB.executescript("""CREATE TABLE IF NOT EXISTS recordings(id TEXT PRIMARY KEY, count INTEGER, rotation INTEGER, state TEXT NOT NULL, retry_at INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0);
 UPDATE recordings SET state='queued' WHERE state='processing';"""); DB.commit()
-client = None; auth_lock=asyncio.Lock(); pending={}; upload_slots=asyncio.Semaphore(2)
+if 'owner' not in {r[1] for r in DB.execute('PRAGMA table_info(files)')}:
+    DB.execute("ALTER TABLE files ADD COLUMN owner TEXT NOT NULL DEFAULT 'owner'"); DB.commit()
+DB.executescript("""CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, created INTEGER NOT NULL, state TEXT NOT NULL, telegram_id INTEGER);
+CREATE INDEX IF NOT EXISTS files_owner_parent ON files(owner,parent);
+CREATE TABLE IF NOT EXISTS login_rate(k TEXT PRIMARY KEY, until INTEGER NOT NULL);"""); DB.commit()
+TENANT=ContextVar('tenant',default='owner')
+ACCOUNTS=DATA/'accounts'; ACCOUNTS.mkdir(exist_ok=True)
+PUBLIC_LOGIN=os.environ.get('AIR_PUBLIC_LOGIN','0')=='1'
+ACCOUNT_LIMIT=max(1,min(100,int(os.environ.get('AIR_ACCOUNT_LIMIT','20'))))
+client=None; auth_lock=asyncio.Lock(); pending={}; upload_slots=asyncio.Semaphore(2)
+clients={}; locks={}; logins={}; qr_tasks={}; connect_locks={}
+def tenant(): return TENANT.get()
+def login_lock(): return auth_lock if tenant()=='owner' else locks.setdefault(tenant(),asyncio.Lock())
+def login_pending(): return pending if tenant()=='owner' else logins.setdefault(tenant(),{})
+def account_row(): return DB.execute('SELECT * FROM accounts WHERE id=?',(tenant(),)).fetchone()
+def account_active(): return tenant()=='owner' or bool(account_row() and account_row()['state']=='active')
+def namespaced(k): return k if tenant()=='owner' else tenant()+':'+k
+def rate(k,seconds):
+    now=int(time.time())
+    DB.execute('DELETE FROM login_rate WHERE until<=?',(now,)); DB.commit()
+    try: DB.execute('INSERT INTO login_rate VALUES(?,?)',(k,now+seconds)); DB.commit()
+    except sqlite3.IntegrityError: raise HTTPException(429,'Please wait before requesting another login')
+
 
 def setting(k):
-    row=DB.execute('SELECT v FROM settings WHERE k=?',(k,)).fetchone(); return row[0] if row else None
+    row=DB.execute('SELECT v FROM settings WHERE k=?',(namespaced(k),)).fetchone(); return row[0] if row else None
 
 def set_setting(k,v):
-    DB.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',(k,str(v))); DB.commit()
+    DB.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',(namespaced(k),str(v))); DB.commit()
 
 def record(id):
-    r=DB.execute('SELECT * FROM files WHERE id=?',(id,)).fetchone()
+    r=DB.execute('SELECT * FROM files WHERE id=? AND owner=?',(id,tenant())).fetchone()
     if not r: raise HTTPException(404,'Not found')
     return dict(r)
 
 def change(id, **kw):
     kw['updated']=int(time.time()*1000)
-    DB.execute('UPDATE files SET '+','.join(k+'=?' for k in kw)+' WHERE id=?',(*kw.values(),id)); DB.commit()
+    DB.execute('UPDATE files SET '+','.join(k+'=?' for k in kw)+' WHERE id=? AND owner=?',(*kw.values(),id,tenant())); DB.commit()
 
-def check(req: Request):
-    if req.method=='POST' and req.url.path=='/pair': return
-    if not secrets.compare_digest(req.headers.get('Authorization','').encode(),('Bearer '+KEY).encode()): raise HTTPException(401,'Invalid access key')
+async def check(req: Request):
+    path=req.url.path
+    if req.method=='POST' and path in ('/pair','/accounts/start'):
+        token=TENANT.set('owner')
+    else:
+        auth=req.headers.get('Authorization','')
+        if secrets.compare_digest(auth.encode(),('Bearer '+KEY).encode()): token=TENANT.set('owner')
+        else:
+            if not auth.startswith('Bearer ') or len(auth)>160: raise HTTPException(401,'Invalid access key')
+            digest=hashlib.sha256(auth[7:].encode()).hexdigest()
+            row=DB.execute('SELECT * FROM accounts WHERE token_hash=?',(digest,)).fetchone()
+            if not row or row['state']=='revoked': raise HTTPException(401,'Invalid access key')
+            if row['state']=='pending':
+                if int(time.time())-row['created']>600: raise HTTPException(401,'Login expired; start again')
+                if path not in ('/auth/phone','/auth/code','/auth/password','/auth/qr','/auth/qr/status','/auth/cancel','/status'): raise HTTPException(403,'Complete Telegram login first')
+            token=TENANT.set(row['id'])
+    try: yield
+    finally: TENANT.reset(token)
 
 async def retry_file_part(call, request):
     """Honor Telegram's cooldown and retry the SAME part, not the entire upload."""
@@ -68,26 +106,73 @@ class PatientTelegramClient(TelegramClient):
 
 async def tg():
     global client
-    if client is None:
-        client=PatientTelegramClient(str(DATA/'telegram'),int(os.environ['TG_API_ID']),os.environ['TG_API_HASH'], flood_sleep_threshold=0)
-    if not client.is_connected(): await client.connect()
-    return client
+    who=tenant()
+    async with connect_locks.setdefault(who,asyncio.Lock()):
+        if who=='owner':
+            if client is None: client=PatientTelegramClient(str(DATA/'telegram'),int(os.environ['TG_API_ID']),os.environ['TG_API_HASH'],flood_sleep_threshold=0)
+            c=client
+        else:
+            row=account_row()
+            if not row or row['state']=='revoked': raise HTTPException(401,'Account disconnected')
+            if who not in clients:
+                folder=ACCOUNTS/who;folder.mkdir(exist_ok=True)
+                clients[who]=PatientTelegramClient(str(folder/'telegram'),int(os.environ['TG_API_ID']),os.environ['TG_API_HASH'],flood_sleep_threshold=0,device_model='AirCloudies Oracle bridge',app_version='0.8')
+            c=clients[who]
+        if not c.is_connected(): await c.connect()
+        return c
 
 async def authorized():
+    if not account_active(): raise HTTPException(403,'Complete Telegram login first')
     c=await tg()
     if not await c.is_user_authorized(): raise HTTPException(409,'Sign in to Telegram first')
     return c
+
+async def activate(c):
+    if tenant()=='owner': return
+    me=await c.get_me()
+    if not me: raise HTTPException(409,'Telegram login not complete')
+    DB.execute("UPDATE accounts SET state='active',telegram_id=? WHERE id=? AND state='pending'",(me.id,tenant())); DB.commit()
+
+async def discard_pending(who):
+    task=qr_tasks.pop(who,None)
+    if task and not task.done():
+        task.cancel()
+        try: await task
+        except asyncio.CancelledError: pass
+    c=clients.pop(who,None)
+    if c:
+        try:
+            if await c.is_user_authorized(): await c.log_out()
+            else: await c.disconnect()
+        except Exception:
+            try: await c.disconnect()
+            except Exception: pass
+    logins.pop(who,None); locks.pop(who,None);connect_locks.pop(who,None)
+    shutil.rmtree(ACCOUNTS/who,ignore_errors=True)
+    DB.execute("DELETE FROM accounts WHERE id=? AND state='pending'",(who,)); DB.commit()
+
+async def cleanup_logins():
+    while True:
+        await asyncio.sleep(30)
+        for row in DB.execute("SELECT id FROM accounts WHERE state='pending' AND created<?",(int(time.time())-600,)).fetchall():
+            who=row['id']
+            async with locks.setdefault(who,asyncio.Lock()):
+                r=DB.execute('SELECT state FROM accounts WHERE id=?',(who,)).fetchone()
+                if r and r['state']=='pending': await discard_pending(who)
 
 @asynccontextmanager
 async def life(app):
     for f in STAGE.iterdir():
         if f.is_file(): f.unlink()
-    worker=asyncio.create_task(recording_worker())
+    worker=asyncio.create_task(recording_worker()); janitor=asyncio.create_task(cleanup_logins())
     try: yield
     finally:
-        worker.cancel()
-        try: await worker
-        except asyncio.CancelledError: pass
+        worker.cancel(); janitor.cancel()
+        await asyncio.gather(worker,janitor,return_exceptions=True)
+        for task in qr_tasks.values(): task.cancel()
+        await asyncio.gather(*qr_tasks.values(),return_exceptions=True);qr_tasks.clear()
+        for c in clients.values(): await c.disconnect()
+        clients.clear();logins.clear();locks.clear();connect_locks.clear()
         if client: await client.disconnect()
 
 app=FastAPI(title='AirCloudies', lifespan=life, dependencies=[Depends(check)], docs_url=None, redoc_url=None, openapi_url=None)
@@ -104,6 +189,51 @@ async def pair(b:Pair):
         DB.execute("DELETE FROM settings WHERE k='pair_until'")
     return {'key':KEY}
 
+@app.post('/accounts/start')
+async def start_account(req:Request):
+    if not PUBLIC_LOGIN: raise HTTPException(403,'New account registration is disabled')
+    # Use transport peer, not arbitrary client-controlled forwarding headers.
+    rate('signup:'+(req.client.host if req.client else 'unknown'),3)
+    if DB.execute("SELECT COUNT(*) FROM accounts WHERE state IN ('pending','active')").fetchone()[0]>=ACCOUNT_LIMIT: raise HTTPException(503,'Registration capacity reached')
+    who=uuid.uuid4().hex; key=secrets.token_urlsafe(48)
+    DB.execute('INSERT INTO accounts(id,token_hash,created,state) VALUES(?,?,?,?)',(who,hashlib.sha256(key.encode()).hexdigest(),int(time.time()),'pending'));DB.commit()
+    return {'key':key,'expires_in':600}
+
+@app.post('/auth/qr')
+async def start_qr():
+    if tenant()=='owner' or account_active(): raise HTTPException(409,'Start a new account first')
+    async with login_lock():
+        who=tenant();p=login_pending()
+        if p.get('method')=='phone': raise HTTPException(409,'Start a fresh login to change method')
+        existing=qr_tasks.get(who)
+        if existing and not existing.done(): raise HTTPException(409,'QR login already pending')
+        if p.get('sent',0)>time.monotonic()-5: raise HTTPException(429,'Wait before refreshing QR')
+        try:
+            c=await tg();qr=await c.qr_login()
+            p.clear();p.update(method='qr',state='waiting',sent=time.monotonic(),tries=0)
+            async def wait():
+                try:
+                    await qr.wait()
+                    await activate(c);p.clear();p['state']='ready'
+                except errors.SessionPasswordNeededError: p.update(state='password',password=True)
+                except asyncio.TimeoutError: p['state']='expired'
+                except asyncio.CancelledError: raise
+                except Exception: p['state']='failed'
+            qr_tasks[who]=asyncio.create_task(wait())
+            return {'url':qr.url,'expires_at':qr.expires.isoformat()}
+        except Exception: raise HTTPException(400,'Telegram could not start QR login')
+
+@app.get('/auth/qr/status')
+async def qr_status():
+    if account_active(): return {'state':'ready'}
+    return {'state':login_pending().get('state','expired')}
+
+@app.post('/auth/cancel')
+async def cancel_login():
+    if tenant()=='owner' or account_active(): raise HTTPException(409,'Only unfinished logins can be cancelled')
+    async with login_lock(): await discard_pending(tenant())
+    return {'ok':True}
+
 class Phone(BaseModel): phone:str
 class Code(BaseModel): code:str
 class Password(BaseModel): password:str
@@ -113,37 +243,43 @@ class Name(BaseModel): name:str
 
 @app.get('/status')
 async def status():
-    c=await tg(); return {'authorized':await c.is_user_authorized(),'channel':setting('channel'),'max_bytes':MAX,'recording_chunks':True}
+    c=await tg(); return {'authorized':account_active() and await c.is_user_authorized(),'channel':setting('channel'),'max_bytes':MAX,'recording_chunks':True,'multi_account':PUBLIC_LOGIN,'account_kind':'owner' if tenant()=='owner' else 'personal'}
 
 @app.post('/auth/phone')
 async def phone(b:Phone):
-    async with auth_lock:
+    async with login_lock():
+        pending=login_pending()
+        if pending.get('method')=='qr': raise HTTPException(409,'Start a fresh login to change method')
+        if not re.fullmatch(r'\+[1-9][0-9]{6,14}',b.phone): raise HTTPException(400,'Use international phone format')
         c=await tg()
         if await c.is_user_authorized(): raise HTTPException(409,'Already signed in')
         if pending.get('sent',0)>time.monotonic()-60: raise HTTPException(429,'Wait 60 seconds before requesting another code')
         try:
-            sent=await c.send_code_request(b.phone); pending.clear(); pending.update(phone=b.phone,hash=sent.phone_code_hash,sent=time.monotonic(),tries=0)
+            rate('phone:'+hashlib.sha256(b.phone.encode()).hexdigest(),60)
+            sent=await c.send_code_request(b.phone); pending.clear(); pending.update(method='phone',phone=b.phone,hash=sent.phone_code_hash,sent=time.monotonic(),tries=0)
             return {'state':'code'}
         except errors.RPCError as e: raise HTTPException(400,type(e).__name__)
 
 @app.post('/auth/code')
 async def code(b:Code):
-    async with auth_lock:
+    async with login_lock():
+        pending=login_pending()
         if not pending.get('phone') or time.monotonic()-pending['sent']>600 or pending['tries']>=5: raise HTTPException(409,'Request a new code')
         pending['tries']+=1
         try:
-            await (await tg()).sign_in(pending['phone'],b.code,phone_code_hash=pending['hash']); pending.clear(); return {'state':'ready'}
+            c=await tg();await c.sign_in(pending['phone'],b.code,phone_code_hash=pending['hash']); await activate(c);pending.clear(); return {'state':'ready'}
         except errors.SessionPasswordNeededError:
             pending['password']=True; return {'state':'password'}
         except errors.RPCError as e: raise HTTPException(400,type(e).__name__)
 
 @app.post('/auth/password')
 async def password(b:Password):
-    async with auth_lock:
+    async with login_lock():
+        pending=login_pending()
         if not pending.get('password') or time.monotonic()-pending['sent']>600 or pending['tries']>=5: raise HTTPException(409,'Request a new code')
         pending['tries']+=1
         try:
-            await (await tg()).sign_in(password=b.password); pending.clear(); return {'state':'ready'}
+            c=await tg();await c.sign_in(password=b.password);await activate(c);pending.clear(); return {'state':'ready'}
         except errors.RPCError as e: raise HTTPException(400,type(e).__name__)
 
 def private_writable(e):
@@ -161,6 +297,20 @@ async def select(b:Channel):
     c=await authorized(); e=await c.get_entity(b.channel)
     if not private_writable(e): raise HTTPException(400,'Choose a private broadcast channel where you can post')
     set_setting('channel',b.channel); return {'ok':True}
+
+@app.post('/channel/create')
+async def create_private_channel():
+    async with login_lock():
+        c=await authorized()
+        if setting('channel'): return {'channel':setting('channel')}
+        from telethon.tl.functions.channels import CreateChannelRequest
+        try:
+            result=await c(CreateChannelRequest(title='AirCloudies Private Drive',about='Personal AirCloudies cloud media storage',broadcast=True,megagroup=False))
+            e=result.chats[0]
+            if not private_writable(e): raise HTTPException(409,'Private channel could not be verified')
+            ch=utils.get_peer_id(e);set_setting('channel',ch)
+            return {'channel':str(ch)}
+        except errors.RPCError as e: raise HTTPException(400,type(e).__name__)
 
 def validate_name(n):
     if not n.strip() or len(n)>240 or '/' in n or '\\' in n or any(ord(x)<32 for x in n) or n in ('.','..'): raise HTTPException(400,'Invalid name')
@@ -180,11 +330,11 @@ async def create(b:New):
             if dt.tzinfo is None: raise ValueError()
             captured=dt.isoformat(timespec='milliseconds')
         except (ValueError,OverflowError): raise HTTPException(400,'Invalid capture timestamp')
-    DB.execute('INSERT INTO files(id,parent,name,mime,status,channel,updated,captured_at) VALUES(?,?,?,?,?,?,?,?)',(id,b.parent,name,b.mime,state,int(ch),int(time.time()*1000),captured)); DB.commit(); return record(id)
+    DB.execute('INSERT INTO files(id,parent,name,mime,status,channel,updated,captured_at,owner) VALUES(?,?,?,?,?,?,?,?,?)',(id,b.parent,name,b.mime,state,int(ch),int(time.time()*1000),captured,tenant())); DB.commit(); return record(id)
 
 @app.get('/files')
 async def listing(parent:str='root'):
-    return {'files':[dict(r) for r in DB.execute('SELECT * FROM files WHERE parent=? ORDER BY updated DESC',(parent,))]}
+    return {'files':[dict(r) for r in DB.execute('SELECT * FROM files WHERE parent=? AND owner=? ORDER BY updated DESC',(parent,tenant()))]}
 
 @app.get('/files/{id}')
 async def get(id:str): return record(id)
@@ -199,10 +349,10 @@ async def remove(id:str):
     if r['status']=='uploading' or DB.execute("SELECT 1 FROM recordings WHERE id=? AND state IN ('receiving','queued','processing')",(id,)).fetchone(): raise HTTPException(409,'Upload in progress')
     if DB.execute('SELECT 1 FROM recordings WHERE id=?',(id,)).fetchone():
         shutil.rmtree(SPOOL/id,ignore_errors=True); DB.execute('DELETE FROM recordings WHERE id=?',(id,)); DB.commit()
-    if DB.execute('SELECT 1 FROM files WHERE parent=?',(id,)).fetchone(): raise HTTPException(409,'Folder is not empty')
+    if DB.execute('SELECT 1 FROM files WHERE parent=? AND owner=?',(id,tenant())).fetchone(): raise HTTPException(409,'Folder is not empty')
     if r['message']:
         c=await authorized(); await c.delete_messages(r['channel'],[r['message']],revoke=True)
-    DB.execute('DELETE FROM files WHERE id=?',(id,)); DB.commit(); return {'ok':True}
+    DB.execute('DELETE FROM files WHERE id=? AND owner=?',(id,tenant())); DB.commit(); return {'ok':True}
 
 async def media_caption(r,path,size,rotation=0):
     mime=r['mime']; kind='Photo' if mime.startswith('image/') else 'Video' if mime.startswith('video/') else 'File'
@@ -311,6 +461,7 @@ async def receive_chunk(id:str,seq:int,req:Request):
     async for part in req.stream():
         if len(data)+len(part)>CHUNK_MAX: raise HTTPException(413,'Chunk exceeds 1 MiB')
         data.extend(part)
+    r=record(id)
     if not data: raise HTTPException(422,'Empty chunk')
     digest=hashlib.sha256(data).hexdigest()
     if not secrets.compare_digest(req.headers.get('X-Chunk-SHA256',''),digest): raise HTTPException(422,'Chunk checksum mismatch')
@@ -364,10 +515,10 @@ async def retry_recording(id:str):
 async def recording_worker():
     while True:
         try:
-            row=DB.execute("SELECT * FROM recordings WHERE state='queued' AND retry_at<=? ORDER BY retry_at,id LIMIT 1",(int(time.time()),)).fetchone()
+            row=DB.execute("SELECT recordings.*,files.owner AS owner FROM recordings JOIN files ON recordings.id=files.id WHERE recordings.state='queued' AND retry_at<=? ORDER BY retry_at,recordings.id LIMIT 1",(int(time.time()),)).fetchone()
             if not row:
-                await asyncio.sleep(2);continue
-            job=dict(row);id=job['id'];path=recording_dir(id)
+                TENANT.set('owner');await asyncio.sleep(2);continue
+            job=dict(row);TENANT.set(job['owner']);id=job['id'];path=recording_dir(id)
             if record(id)['status']=='ready':
                 DB.execute("UPDATE recordings SET state='ready' WHERE id=?",(id,));DB.commit();shutil.rmtree(path,ignore_errors=True);continue
             async with upload_slots:

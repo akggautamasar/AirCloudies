@@ -87,6 +87,33 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.c.post('/pair',json={'code':token}).status_code,403)
         main.set_setting('pair_code',hashlib.sha256(token.encode()).hexdigest());main.set_setting('pair_until',int(time.time())-1)
         self.assertEqual(self.c.post('/pair',json={'code':token}).status_code,403)
+    def test_tenant_isolation(self):
+        import hashlib,uuid,time
+        owner_id=self.create('owner-secret.txt')
+        who=uuid.uuid4().hex;key='test-'+uuid.uuid4().hex
+        main.DB.execute("INSERT INTO accounts(id,token_hash,created,state) VALUES(?,?,?,?)",(who,hashlib.sha256(key.encode()).hexdigest(),int(time.time()),'active'));main.DB.commit()
+        token=main.TENANT.set(who)
+        try: main.set_setting('channel',-1002)
+        finally: main.TENANT.reset(token)
+        h={'Authorization':'Bearer '+key}
+        r=self.c.post('/files',headers=h,json={'name':'tenant.txt'});self.assertEqual(r.status_code,200,r.text);id=r.json()['id']
+        self.assertEqual(r.json()['channel'],-1002)
+        self.assertNotIn(owner_id,[f['id'] for f in self.c.get('/files',headers=h).json()['files']])
+        self.assertNotIn(id,[f['id'] for f in self.c.get('/files',headers=self.h).json()['files']])
+        for method,path,body in [('GET','/files/'+owner_id,None),('DELETE','/files/'+owner_id,None),('POST','/files/'+owner_id+'/rename',{'name':'stolen'}),('GET','/files/'+owner_id+'/content',None),('GET','/recordings/'+owner_id,None),('POST','/recordings/'+owner_id+'/retry',{}),('PUT','/recordings/'+owner_id+'/chunks/0',None)]:
+            r=self.c.request(method,path,headers=h,json=body);self.assertEqual(r.status_code,404,(method,path,r.text))
+        self.assertEqual(self.c.get('/files/'+id,headers=self.h).status_code,404)
+        self.assertEqual(main.setting('channel'),'-1001')
+    def test_pending_account_restricted(self):
+        import hashlib,uuid,time
+        key='pending-'+uuid.uuid4().hex;who=uuid.uuid4().hex
+        main.DB.execute("INSERT INTO accounts(id,token_hash,created,state) VALUES(?,?,?,?)",(who,hashlib.sha256(key.encode()).hexdigest(),int(time.time()),'pending'));main.DB.commit()
+        h={'Authorization':'Bearer '+key}
+        self.assertEqual(self.c.get('/files',headers=h).status_code,403)
+        self.assertEqual(self.c.post('/channel/create',headers=h).status_code,403)
+        self.assertEqual(self.c.get('/status',headers=h).json()['authorized'],False)
+    def test_public_registration_disabled(self):
+        with patch.object(main,'PUBLIC_LOGIN',False): self.assertEqual(self.c.post('/accounts/start').status_code,403)
     def test_access_control(self):self.assertEqual(self.c.get('/status').status_code,401)
     def test_roundtrip(self):
         parent=self.create('Docs','vnd.android.document/directory');id=self.create(parent=parent); data=b'Hello world\x00'
