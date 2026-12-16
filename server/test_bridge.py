@@ -30,6 +30,15 @@ class Tests(unittest.TestCase):
     def tearDown(self):self.c.__exit__(None,None,None)
     def create(self,name='file.txt',mime='text/plain',parent='root'):
         r=self.c.post('/files',json=dict(name=name,mime=mime,parent=parent),headers=self.h);self.assertEqual(r.status_code,200,r.text);return r.json()['id']
+    def test_pair_once(self):
+        import hashlib,time
+        token='a'*64
+        main.set_setting('pair_code',hashlib.sha256(token.encode()).hexdigest());main.set_setting('pair_until',int(time.time())+60)
+        self.assertEqual(self.c.post('/pair',json={'code':'b'*64}).status_code,403)
+        self.assertEqual(self.c.post('/pair',json={'code':token}).json()['key'],'x'*40)
+        self.assertEqual(self.c.post('/pair',json={'code':token}).status_code,403)
+        main.set_setting('pair_code',hashlib.sha256(token.encode()).hexdigest());main.set_setting('pair_until',int(time.time())-1)
+        self.assertEqual(self.c.post('/pair',json={'code':token}).status_code,403)
     def test_access_control(self):self.assertEqual(self.c.get('/status').status_code,401)
     def test_roundtrip(self):
         parent=self.create('Docs','vnd.android.document/directory');id=self.create(parent=parent); data=b'Hello world\x00'

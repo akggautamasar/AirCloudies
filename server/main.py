@@ -1,4 +1,4 @@
-import os, secrets, sqlite3, tempfile, time, uuid, asyncio, logging
+import os, secrets, sqlite3, tempfile, time, uuid, asyncio, logging, hashlib, re
 from pathlib import Path
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request, Depends
@@ -33,6 +33,7 @@ def change(id, **kw):
     DB.execute('UPDATE files SET '+','.join(k+'=?' for k in kw)+' WHERE id=?',(*kw.values(),id)); DB.commit()
 
 def check(req: Request):
+    if req.method=='POST' and req.url.path=='/pair': return
     if not secrets.compare_digest(req.headers.get('Authorization','').encode(),('Bearer '+KEY).encode()): raise HTTPException(401,'Invalid access key')
 
 async def tg():
@@ -55,6 +56,19 @@ async def life(app):
     if client: await client.disconnect()
 
 app=FastAPI(title='AirCloudies', lifespan=life, dependencies=[Depends(check)], docs_url=None, redoc_url=None, openapi_url=None)
+class Pair(BaseModel): code:str
+
+@app.post('/pair')
+async def pair(b:Pair):
+    if not re.fullmatch(r'[a-f0-9]{64}',b.code): raise HTTPException(403,'Invalid or expired pairing code')
+    digest=hashlib.sha256(b.code.encode()).hexdigest()
+    # One successful exchange only; the conditional DELETE is atomic, even across CLI processes.
+    with DB:
+        count=DB.execute("DELETE FROM settings WHERE k='pair_code' AND v=? AND EXISTS (SELECT 1 FROM settings WHERE k='pair_until' AND CAST(v AS INTEGER)>?)",(digest,int(time.time()))).rowcount
+        if count!=1: raise HTTPException(403,'Invalid or expired pairing code')
+        DB.execute("DELETE FROM settings WHERE k='pair_until'")
+    return {'key':KEY}
+
 class Phone(BaseModel): phone:str
 class Code(BaseModel): code:str
 class Password(BaseModel): password:str

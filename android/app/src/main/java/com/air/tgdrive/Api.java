@@ -30,6 +30,13 @@ final class Api {
         Cipher c=Cipher.getInstance("AES/GCM/NoPadding"); c.init(Cipher.ENCRYPT_MODE,secret());
         prefs.edit().putString("url",url.trim().replaceAll("/+$", "")).putString("key",Base64.encodeToString(c.doFinal(key.getBytes(StandardCharsets.UTF_8)),Base64.NO_WRAP)).putString("iv",Base64.encodeToString(c.getIV(),Base64.NO_WRAP)).apply();
     }
+    void pair(String link)throws Exception {
+        URI u=new URI(link.trim());
+        if(!"https".equals(u.getScheme())||u.getHost()==null||u.getUserInfo()!=null||u.getQuery()!=null||u.getFragment()==null||!u.getFragment().matches("[a-f0-9]{64}"))throw new IOException("Paste the complete HTTPS pairing link from Oracle");
+        String base=new URI(u.getScheme(),null,u.getHost(),u.getPort(),u.getPath(),null,null).toString().replaceAll("/+$","");
+        HttpURLConnection c=(HttpURLConnection)new URL(base+"/pair").openConnection();
+        try{c.setInstanceFollowRedirects(false);c.setConnectTimeout(20000);c.setReadTimeout(30000);c.setRequestMethod("POST");c.setDoOutput(true);c.setRequestProperty("Content-Type","application/json");try(OutputStream out=c.getOutputStream()){out.write(obj("code",u.getFragment()).toString().getBytes(StandardCharsets.UTF_8));}ensure(c);JSONObject response=new JSONObject(read(c.getInputStream()));configure(base,response.getString("key"));}finally{c.disconnect();}
+    }
     String key()throws Exception { Cipher c=Cipher.getInstance("AES/GCM/NoPadding"); c.init(Cipher.DECRYPT_MODE,secret(),new GCMParameterSpec(128,Base64.decode(prefs.getString("iv",""),Base64.NO_WRAP))); return new String(c.doFinal(Base64.decode(prefs.getString("key",""),Base64.NO_WRAP)),StandardCharsets.UTF_8); }
     HttpURLConnection connect(String method,String path)throws Exception {
         if(!configured())throw new IOException("Configure server in AirCloudies first");
