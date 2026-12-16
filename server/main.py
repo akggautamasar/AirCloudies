@@ -129,6 +129,8 @@ async def authorized():
 
 async def activate(c):
     if tenant()=='owner': return
+    row=account_row()
+    if not row or row['state']!='pending' or int(time.time())-row['created']>600: raise HTTPException(409,'Login expired')
     me=await c.get_me()
     if not me: raise HTTPException(409,'Telegram login not complete')
     DB.execute("UPDATE accounts SET state='active',telegram_id=? WHERE id=? AND state='pending'",(me.id,tenant())); DB.commit()
@@ -140,6 +142,13 @@ async def discard_pending(who):
         try: await task
         except asyncio.CancelledError: pass
     c=clients.pop(who,None)
+    if not c and (ACCOUNTS/who/'telegram.session').exists():
+        try:
+            token=TENANT.set(who)
+            try: c=await tg()
+            finally: TENANT.reset(token)
+            clients.pop(who,None)
+        except Exception: c=None
     if c:
         try:
             if await c.is_user_authorized(): await c.log_out()
@@ -231,7 +240,9 @@ async def qr_status():
 @app.post('/auth/cancel')
 async def cancel_login():
     if tenant()=='owner' or account_active(): raise HTTPException(409,'Only unfinished logins can be cancelled')
-    async with login_lock(): await discard_pending(tenant())
+    async with login_lock():
+        if account_active(): raise HTTPException(409,'Already authorized')
+        await discard_pending(tenant())
     return {'ok':True}
 
 class Phone(BaseModel): phone:str

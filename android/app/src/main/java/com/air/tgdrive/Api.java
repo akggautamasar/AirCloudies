@@ -17,6 +17,7 @@ final class Api {
     void reload(){savedUrl=prefs.getString("url","");savedKey=prefs.getString("key","");savedIv=prefs.getString("iv","");}
     boolean configured(){return !savedUrl.isEmpty()&&!savedKey.isEmpty();}
     String url(){return savedUrl;}
+    String rootId(){try{byte[] d=java.security.MessageDigest.getInstance("SHA-256").digest((savedUrl+"\n"+key()).getBytes(StandardCharsets.UTF_8));return "root-"+Base64.encodeToString(d,Base64.URL_SAFE|Base64.NO_WRAP|Base64.NO_PADDING);}catch(Exception e){return "disconnected";}}
     void clear(){prefs.edit().clear().commit();reload();}
     javax.crypto.SecretKey secret() throws Exception {
         KeyStore ks=KeyStore.getInstance("AndroidKeyStore"); ks.load(null);

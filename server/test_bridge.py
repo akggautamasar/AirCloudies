@@ -104,6 +104,26 @@ class Tests(unittest.TestCase):
             r=self.c.request(method,path,headers=h,json=body);self.assertEqual(r.status_code,404,(method,path,r.text))
         self.assertEqual(self.c.get('/files/'+id,headers=self.h).status_code,404)
         self.assertEqual(main.setting('channel'),'-1001')
+    def test_worker_uses_recording_owner(self):
+        import hashlib,uuid,time
+        who=uuid.uuid4().hex;key='test-'+uuid.uuid4().hex
+        main.DB.execute("INSERT INTO accounts(id,token_hash,created,state) VALUES(?,?,?,?)",(who,hashlib.sha256(key.encode()).hexdigest(),int(time.time()),'active'));main.DB.commit()
+        token=main.TENANT.set(who)
+        try: main.set_setting('channel',-1003)
+        finally: main.TENANT.reset(token)
+        h={'Authorization':'Bearer '+key}
+        id=self.c.post('/files',headers=h,json={'name':'tenant-video.mp4','mime':'video/mp4'}).json()['id']
+        path=pathlib.Path(folder.name)/'tenant.ts'
+        subprocess.run(['ffmpeg','-y','-v','error','-f','lavfi','-i','color=c=black:s=160x120:r=10','-t','1','-c:v','libx264','-f','mpegts',str(path)],check=True)
+        data=path.read_bytes()
+        r=self.c.put('/recordings/'+id+'/chunks/0',headers={**h,'X-Chunk-SHA256':hashlib.sha256(data).hexdigest()},content=data);self.assertEqual(r.status_code,200,r.text)
+        r=self.c.post('/recordings/'+id+'/finish',headers=h,json={'count':1,'rotation':0});self.assertEqual(r.status_code,200,r.text)
+        for _ in range(50):
+            state=self.c.get('/files/'+id,headers=h).json()
+            if state['status']=='ready': break
+            time.sleep(.2)
+        self.assertEqual(state['status'],'ready',str(state));self.assertEqual(state['channel'],-1003)
+        self.assertEqual(self.c.get('/files/'+id+'/content',headers=self.h).status_code,404)
     def test_pending_account_restricted(self):
         import hashlib,uuid,time
         key='pending-'+uuid.uuid4().hex;who=uuid.uuid4().hex
