@@ -52,5 +52,13 @@ final class Api {
     JSONObject upload(String id,InputStream in,boolean video)throws Exception {return upload(id,in,video,()->true);}
     JSONObject upload(String id,InputStream in,boolean video,java.util.function.BooleanSupplier complete)throws Exception {return upload(id,in,video,complete,0);}
     JSONObject upload(String id,InputStream in,boolean video,java.util.function.BooleanSupplier complete,int rotation)throws Exception {HttpURLConnection c=connect("PUT","/files/"+id+"/content?transport="+(video?"mpegts":"raw")+"&rotation="+rotation);try{c.setReadTimeout(45*60*1000);c.setDoOutput(true);c.setChunkedStreamingMode(65536);c.setRequestProperty("Content-Type","application/octet-stream");try(OutputStream out=c.getOutputStream()){copy(in,out);if(complete.getAsBoolean())out.write("AIR-TGDRIVE-END-1".getBytes(StandardCharsets.US_ASCII));}ensure(c);return new JSONObject(read(c.getInputStream()));}finally{c.disconnect();}}
+    void sendChunk(String id,int seq,byte[] bytes)throws Exception {
+        HttpURLConnection c=connect("PUT","/recordings/"+id+"/chunks/"+seq);
+        try{c.setDoOutput(true);c.setFixedLengthStreamingMode(bytes.length);c.setReadTimeout(30000);c.setRequestProperty("Content-Type","application/octet-stream");
+            byte[] digest=java.security.MessageDigest.getInstance("SHA-256").digest(bytes);StringBuilder hash=new StringBuilder();for(byte b:digest)hash.append(String.format(java.util.Locale.US,"%02x",b&255));c.setRequestProperty("X-Chunk-SHA256",hash.toString());
+            try(OutputStream out=c.getOutputStream()){out.write(bytes);}ensure(c);read(c.getInputStream());
+        }finally{c.disconnect();}
+    }
+    JSONObject finishRecording(String id,int count,int rotation)throws Exception {JSONObject b=new JSONObject();b.put("count",count);b.put("rotation",rotation);return json("POST","/recordings/"+id+"/finish",b);}
     void download(String id,OutputStream out)throws Exception {HttpURLConnection c=connect("GET","/files/"+id+"/content");try{ensure(c);try(InputStream in=c.getInputStream()){copy(in,out);}}finally{c.disconnect();}}
 }

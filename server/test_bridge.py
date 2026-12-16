@@ -30,6 +30,24 @@ class Tests(unittest.TestCase):
     def tearDown(self):self.c.__exit__(None,None,None)
     def create(self,name='file.txt',mime='text/plain',parent='root'):
         r=self.c.post('/files',json=dict(name=name,mime=mime,parent=parent),headers=self.h);self.assertEqual(r.status_code,200,r.text);return r.json()['id']
+    def test_chunk_upload_and_merge(self):
+        import hashlib,time
+        path=pathlib.Path(folder.name)/'chunks.ts'
+        subprocess.run(['ffmpeg','-y','-v','error','-f','lavfi','-i','color=c=black:s=160x120:r=10','-t','1','-c:v','libx264','-f','mpegts',str(path)],check=True)
+        data=path.read_bytes();parts=[data[:len(data)//2],data[len(data)//2:]]
+        id=self.create('chunks.mp4','video/mp4')
+        for i,b in enumerate(parts):
+            h={**self.h,'X-Chunk-SHA256':hashlib.sha256(b).hexdigest()}
+            for _ in range(2):
+                r=self.c.put(f'/recordings/{id}/chunks/{i}',headers=h,content=b);self.assertEqual(r.status_code,200,r.text)
+        r=self.c.post(f'/recordings/{id}/finish',headers=self.h,json={'count':3,'rotation':0});self.assertEqual(r.status_code,409)
+        r=self.c.post(f'/recordings/{id}/finish',headers=self.h,json={'count':2,'rotation':0});self.assertEqual(r.status_code,200,r.text)
+        for _ in range(50):
+            state=self.c.get(f'/files/{id}',headers=self.h).json()
+            if state['status']=='ready':break
+            time.sleep(.2)
+        self.assertEqual(state['status'],'ready',str(state))
+        self.assertEqual(self.c.get(f'/files/{id}/content',headers=self.h).content[4:8],b'ftyp')
     def test_retry_same_file_part(self):
         import asyncio
         from unittest.mock import AsyncMock

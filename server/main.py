@@ -1,6 +1,7 @@
 import os, secrets, sqlite3, tempfile, time, uuid, asyncio, logging, hashlib, re, json
 from datetime import datetime, timezone
 from pathlib import Path
+import shutil
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request, Depends
 from fastapi.responses import StreamingResponse
@@ -10,6 +11,9 @@ from telethon import TelegramClient, utils, errors, types
 os.umask(0o077)
 DATA = Path(os.environ.get('DATA_DIR', './data')).resolve(); DATA.mkdir(parents=True, exist_ok=True)
 STAGE = DATA/'stage'; STAGE.mkdir(exist_ok=True)
+SPOOL = DATA/'recordings'; SPOOL.mkdir(exist_ok=True)
+CHUNK_MAX=1024*1024
+SPOOL_MAX=8*1024**3
 KEY = os.environ['AIR_ACCESS_KEY']; assert len(KEY)>=32, 'AIR_ACCESS_KEY must have 32+ characters'
 MAX = int(os.environ.get('MAX_BYTES', 1900*1024*1024))
 DB = sqlite3.connect(DATA/'index.sqlite', check_same_thread=False); DB.row_factory = sqlite3.Row
@@ -18,6 +22,8 @@ CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY,parent TEXT,name TEXT,mime 
 UPDATE files SET status='failed',error='Server restarted before confirmation' WHERE status='uploading';'''); DB.commit()
 if 'captured_at' not in {r[1] for r in DB.execute('PRAGMA table_info(files)')}:
     DB.execute('ALTER TABLE files ADD COLUMN captured_at TEXT'); DB.commit()
+DB.executescript("""CREATE TABLE IF NOT EXISTS recordings(id TEXT PRIMARY KEY, count INTEGER, rotation INTEGER, state TEXT NOT NULL, retry_at INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0);
+UPDATE recordings SET state='queued' WHERE state='processing';"""); DB.commit()
 client = None; auth_lock=asyncio.Lock(); pending={}; upload_slots=asyncio.Semaphore(2)
 
 def setting(k):
@@ -76,8 +82,13 @@ async def authorized():
 async def life(app):
     for f in STAGE.iterdir():
         if f.is_file(): f.unlink()
-    yield
-    if client: await client.disconnect()
+    worker=asyncio.create_task(recording_worker())
+    try: yield
+    finally:
+        worker.cancel()
+        try: await worker
+        except asyncio.CancelledError: pass
+        if client: await client.disconnect()
 
 app=FastAPI(title='AirCloudies', lifespan=life, dependencies=[Depends(check)], docs_url=None, redoc_url=None, openapi_url=None)
 class Pair(BaseModel): code:str
@@ -102,7 +113,7 @@ class Name(BaseModel): name:str
 
 @app.get('/status')
 async def status():
-    c=await tg(); return {'authorized':await c.is_user_authorized(),'channel':setting('channel'),'max_bytes':MAX}
+    c=await tg(); return {'authorized':await c.is_user_authorized(),'channel':setting('channel'),'max_bytes':MAX,'recording_chunks':True}
 
 @app.post('/auth/phone')
 async def phone(b:Phone):
@@ -185,7 +196,9 @@ async def rename(id:str,b:Name):
 @app.delete('/files/{id}')
 async def remove(id:str):
     r=record(id)
-    if r['status']=='uploading': raise HTTPException(409,'Upload in progress')
+    if r['status']=='uploading' or DB.execute("SELECT 1 FROM recordings WHERE id=? AND state IN ('receiving','queued','processing')",(id,)).fetchone(): raise HTTPException(409,'Upload in progress')
+    if DB.execute('SELECT 1 FROM recordings WHERE id=?',(id,)).fetchone():
+        shutil.rmtree(SPOOL/id,ignore_errors=True); DB.execute('DELETE FROM recordings WHERE id=?',(id,)); DB.commit()
     if DB.execute('SELECT 1 FROM files WHERE parent=?',(id,)).fetchone(): raise HTTPException(409,'Folder is not empty')
     if r['message']:
         c=await authorized(); await c.delete_messages(r['channel'],[r['message']],revoke=True)
@@ -217,12 +230,35 @@ async def media_caption(r,path,size,rotation=0):
     lines.append('Reference: '+r['id'])
     return '\n'.join(lines)
 
+async def publish_staged(id,r,c,src,dest,size,transport,rotation):
+    path=src
+    if transport=='mpegts':
+        rotation_args=['-display_rotation:v:0',str(-rotation)] if rotation else []
+        p=await asyncio.create_subprocess_exec('ffmpeg','-nostdin','-v','error','-y','-f','mpegts',*rotation_args,'-i',str(src),'-map','0:v:0','-map','0:a:0?','-c','copy','-movflags','+faststart',str(dest),stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.DEVNULL)
+        try: result=await asyncio.wait_for(p.wait(),timeout=300)
+        except asyncio.TimeoutError:
+            p.kill(); await p.wait(); raise HTTPException(422,'Video conversion timed out')
+        if result or not dest.exists(): raise HTTPException(422,'Invalid camera stream')
+        path=dest; size=dest.stat().st_size
+        if size>MAX: raise HTTPException(413,'Converted file too large')
+    e=await c.get_entity(r['channel'])
+    if not private_writable(e): raise HTTPException(409,'Destination is no longer private or writable')
+    handle=await c.upload_file(str(path),file_name=r['name'])
+    try:
+        caption=await media_caption(r,path,size,rotation)
+    except Exception:
+        logging.exception('Optional media metadata failed for %s',id)
+        caption='AirCloudies | '+r['name']+'\nReference: '+id
+    msg=await c.send_file(e,handle,force_document=True,mime_type=r['mime'],caption=caption,parse_mode=None,attributes=[types.DocumentAttributeFilename(r['name'])])
+    change(id,status='ready',size=size,message=msg.id,error=''); return record(id)
+
+
 @app.put('/files/{id}/content')
 async def upload(id:str, req:Request, transport:str='raw', rotation:int=0):
     if rotation not in (0,90,180,270): raise HTTPException(400,'Invalid video rotation')
     if transport not in ('raw','mpegts'): raise HTTPException(400,'Unknown transport')
     c=await authorized(); r=record(id)
-    if r['status'] not in ('pending','failed'): raise HTTPException(409,'File not writable')
+    if r['status'] not in ('pending','failed') or DB.execute('SELECT 1 FROM recordings WHERE id=?',(id,)).fetchone(): raise HTTPException(409,'File not writable')
     if upload_slots.locked(): raise HTTPException(429,'Two uploads already active')
     await upload_slots.acquire(); change(id,status='uploading',error='')
     src=STAGE/(id+'.part'); dest=STAGE/(id+'.mp4'); size=0
@@ -239,26 +275,7 @@ async def upload(id:str, req:Request, transport:str='raw', rotation:int=0):
             if f.read()!=marker: raise HTTPException(422,'Transfer not finalized')
             f.truncate(size-len(marker))
         size-=len(marker)
-        path=src
-        if transport=='mpegts':
-            rotation_args=['-display_rotation:v:0',str(-rotation)] if rotation else []
-            p=await asyncio.create_subprocess_exec('ffmpeg','-nostdin','-v','error','-y','-f','mpegts',*rotation_args,'-i',str(src),'-map','0:v:0','-map','0:a:0?','-c','copy','-movflags','+faststart',str(dest),stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.DEVNULL)
-            try: result=await asyncio.wait_for(p.wait(),timeout=300)
-            except asyncio.TimeoutError:
-                p.kill(); await p.wait(); raise HTTPException(422,'Video conversion timed out')
-            if result or not dest.exists(): raise HTTPException(422,'Invalid camera stream')
-            path=dest; size=dest.stat().st_size
-            if size>MAX: raise HTTPException(413,'Converted file too large')
-        e=await c.get_entity(r['channel'])
-        if not private_writable(e): raise HTTPException(409,'Destination is no longer private or writable')
-        handle=await c.upload_file(str(path),file_name=r['name'])
-        try:
-            caption=await media_caption(r,path,size,rotation)
-        except Exception:
-            logging.exception('Optional media metadata failed for %s',id)
-            caption='AirCloudies | '+r['name']+'\nReference: '+id
-        msg=await c.send_file(e,handle,force_document=True,mime_type=r['mime'],caption=caption,parse_mode=None,attributes=[types.DocumentAttributeFilename(r['name'])])
-        change(id,status='ready',size=size,message=msg.id,error=''); return record(id)
+        return await publish_staged(id,r,c,src,dest,size,transport,rotation)
     except BaseException as e:
         change(id,status='failed',error=str(e.detail) if isinstance(e,HTTPException) else type(e).__name__)
         if isinstance(e,(HTTPException,asyncio.CancelledError)): raise
@@ -269,6 +286,120 @@ async def upload(id:str, req:Request, transport:str='raw', rotation:int=0):
         raise HTTPException(502,'Upload failed; check server logs')
     finally:
         src.unlink(missing_ok=True); dest.unlink(missing_ok=True); upload_slots.release()
+
+
+class FinishRecording(BaseModel):
+    count:int
+    rotation:int=0
+
+def recording_dir(id):
+    if not re.fullmatch(r'[a-f0-9]{32}',id): raise HTTPException(404,'Invalid recording')
+    return SPOOL/id
+
+def recording_state(id):
+    row=DB.execute('SELECT * FROM recordings WHERE id=?',(id,)).fetchone()
+    return dict(row) if row else None
+
+def chunks(path):
+    return sorted(path.glob('*.chunk')) if path.exists() else []
+
+@app.put('/recordings/{id}/chunks/{seq}')
+async def receive_chunk(id:str,seq:int,req:Request):
+    r=record(id); path=recording_dir(id)
+    if r['mime']!='video/mp4' or seq<0 or seq>=8192: raise HTTPException(400,'Invalid chunk')
+    data=bytearray()
+    async for part in req.stream():
+        if len(data)+len(part)>CHUNK_MAX: raise HTTPException(413,'Chunk exceeds 1 MiB')
+        data.extend(part)
+    if not data: raise HTTPException(422,'Empty chunk')
+    digest=hashlib.sha256(data).hexdigest()
+    if not secrets.compare_digest(req.headers.get('X-Chunk-SHA256',''),digest): raise HTTPException(422,'Chunk checksum mismatch')
+    target=path/f'{seq:08d}.chunk'
+    state=recording_state(id)
+    if target.exists():
+        if hashlib.sha256(target.read_bytes()).hexdigest()!=digest: raise HTTPException(409,'Chunk content conflict')
+        return {'seq':seq,'bytes':len(data)}
+    if r['status']=='ready' or (state and state['state']!='receiving') or (not state and r['status']!='pending'): raise HTTPException(409,'Recording is closed')
+    old=chunks(path)
+    if seq!=len(old): raise HTTPException(409,'Expected next sequential chunk')
+    if sum(x.stat().st_size for x in old)+len(data)>MAX: raise HTTPException(413,'Recording exceeds file limit')
+    if sum(x.stat().st_size for x in SPOOL.glob('*/*.chunk'))+len(data)>SPOOL_MAX or shutil.disk_usage(SPOOL).free<3*1024**3: raise HTTPException(507,'Oracle recording spool full')
+    path.mkdir(exist_ok=True)
+    temp=path/f'{seq:08d}.tmp'
+    with temp.open('wb') as out:
+        out.write(data);out.flush();os.fsync(out.fileno())
+    os.replace(temp,target)
+    fd=os.open(path,os.O_RDONLY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+    DB.execute("INSERT OR IGNORE INTO recordings(id,state) VALUES(?,'receiving')",(id,));DB.commit()
+    return {'seq':seq,'bytes':len(data)}
+
+@app.post('/recordings/{id}/finish')
+async def finish_recording(id:str,b:FinishRecording):
+    r=record(id);path=recording_dir(id);state=recording_state(id)
+    if b.rotation not in (0,90,180,270) or b.count<1 or b.count>8192: raise HTTPException(400,'Invalid finalization')
+    if r['status']=='ready': return r
+    if state and state['state'] in ('queued','processing'):
+        if state['count']!=b.count or state['rotation']!=b.rotation: raise HTTPException(409,'Finalization mismatch')
+        return r
+    expected=[f'{i:08d}.chunk' for i in range(b.count)]
+    if [x.name for x in chunks(path)]!=expected: raise HTTPException(409,'Missing recording chunks')
+    DB.execute("UPDATE recordings SET count=?,rotation=?,state='queued',retry_at=0,attempts=0 WHERE id=?",(b.count,b.rotation,id));DB.commit()
+    change(id,status='queued',error='')
+    return record(id)
+
+@app.get('/recordings/{id}')
+async def get_recording(id:str):
+    r=record(id); state=recording_state(id)
+    return {'file':r,'recording':state,'received':len(chunks(recording_dir(id)))}
+
+@app.post('/recordings/{id}/retry')
+async def retry_recording(id:str):
+    r=record(id);state=recording_state(id)
+    if not state or state['state']!='failed' or not state['count']: raise HTTPException(409,'No finalized recording to retry')
+    DB.execute("UPDATE recordings SET state='queued',retry_at=0,attempts=0 WHERE id=?",(id,));DB.commit();change(id,status='queued',error='')
+    return record(id)
+
+async def recording_worker():
+    while True:
+        try:
+            row=DB.execute("SELECT * FROM recordings WHERE state='queued' AND retry_at<=? ORDER BY retry_at,id LIMIT 1",(int(time.time()),)).fetchone()
+            if not row:
+                await asyncio.sleep(2);continue
+            job=dict(row);id=job['id'];path=recording_dir(id)
+            if record(id)['status']=='ready':
+                DB.execute("UPDATE recordings SET state='ready' WHERE id=?",(id,));DB.commit();shutil.rmtree(path,ignore_errors=True);continue
+            async with upload_slots:
+                DB.execute("UPDATE recordings SET state='processing' WHERE id=?",(id,));DB.commit();change(id,status='uploading',error='')
+                src=STAGE/(id+'.part');dest=STAGE/(id+'.mp4')
+                try:
+                    expected=[f'{i:08d}.chunk' for i in range(job['count'])]
+                    parts=chunks(path)
+                    if [p.name for p in parts]!=expected: raise RuntimeError('Missing chunks')
+                    def join():
+                        with src.open('wb') as out:
+                            for part in parts:
+                                with part.open('rb') as inp: shutil.copyfileobj(inp,out)
+                        return src.stat().st_size
+                    size=await asyncio.to_thread(join)
+                    await publish_staged(id,record(id),await authorized(),src,dest,size,'mpegts',job['rotation'])
+                    DB.execute("UPDATE recordings SET state='ready' WHERE id=?",(id,));DB.commit();shutil.rmtree(path,ignore_errors=True)
+                except asyncio.CancelledError: raise
+                except Exception as exc:
+                    attempts=job['attempts']+1
+                    retryable=not isinstance(exc,HTTPException) or exc.status_code>=500
+                    retryable=retryable and attempts<5
+                    delay=max(min(300,15*2**attempts),int(getattr(exc,'seconds',0))+1)
+                    state='queued' if retryable else 'failed'
+                    DB.execute('UPDATE recordings SET state=?,retry_at=?,attempts=? WHERE id=?',(state,int(time.time())+delay,attempts,id));DB.commit()
+                    change(id,status=state,error='Retained on Oracle: '+type(exc).__name__)
+                    logging.exception('Recording processing failed %s; chunks retained',id)
+                finally:
+                    src.unlink(missing_ok=True);dest.unlink(missing_ok=True)
+        except asyncio.CancelledError: raise
+        except Exception:
+            logging.exception('Recording worker error');await asyncio.sleep(5)
 
 @app.get('/files/{id}/content')
 async def download(id:str):
