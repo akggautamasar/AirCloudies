@@ -39,10 +39,31 @@ def check(req: Request):
     if req.method=='POST' and req.url.path=='/pair': return
     if not secrets.compare_digest(req.headers.get('Authorization','').encode(),('Bearer '+KEY).encode()): raise HTTPException(401,'Invalid access key')
 
+async def retry_file_part(call, request):
+    """Honor Telegram's cooldown and retry the SAME part, not the entire upload."""
+    started=time.monotonic()
+    for attempt in range(21):
+        try:
+            return await call(request)
+        except Exception as exc:
+            if type(exc).__name__ not in ('FloodPremiumWaitError','FloodWaitError'):
+                raise
+            delay=max(1,int(getattr(exc,'seconds',0)))+1
+            if attempt==20 or time.monotonic()-started+delay>1200:
+                raise
+            logging.warning('Telegram upload cooldown: waiting %s seconds before retrying file part',delay)
+            await asyncio.sleep(delay)
+
+class PatientTelegramClient(TelegramClient):
+    async def __call__(self, request, *args, **kwargs):
+        if type(request).__name__ in ('SaveFilePartRequest','SaveBigFilePartRequest'):
+            return await retry_file_part(lambda part: super(PatientTelegramClient,self).__call__(part,*args,**kwargs),request)
+        return await super().__call__(request,*args,**kwargs)
+
 async def tg():
     global client
     if client is None:
-        client=TelegramClient(str(DATA/'telegram'),int(os.environ['TG_API_ID']),os.environ['TG_API_HASH'], flood_sleep_threshold=0)
+        client=PatientTelegramClient(str(DATA/'telegram'),int(os.environ['TG_API_ID']),os.environ['TG_API_HASH'], flood_sleep_threshold=0)
     if not client.is_connected(): await client.connect()
     return client
 
@@ -231,13 +252,21 @@ async def upload(id:str, req:Request, transport:str='raw', rotation:int=0):
         e=await c.get_entity(r['channel'])
         if not private_writable(e): raise HTTPException(409,'Destination is no longer private or writable')
         handle=await c.upload_file(str(path),file_name=r['name'])
-        caption=await media_caption(r,path,size,rotation)
+        try:
+            caption=await media_caption(r,path,size,rotation)
+        except Exception:
+            logging.exception('Optional media metadata failed for %s',id)
+            caption='AirCloudies | '+r['name']+'\nReference: '+id
         msg=await c.send_file(e,handle,force_document=True,mime_type=r['mime'],caption=caption,parse_mode=None,attributes=[types.DocumentAttributeFilename(r['name'])])
         change(id,status='ready',size=size,message=msg.id,error=''); return record(id)
     except BaseException as e:
         change(id,status='failed',error=str(e.detail) if isinstance(e,HTTPException) else type(e).__name__)
         if isinstance(e,(HTTPException,asyncio.CancelledError)): raise
-        logging.exception('Upload failed: %s',id); raise HTTPException(502,'Upload failed; check server logs')
+        logging.exception('Upload failed: %s',id)
+        if type(e).__name__ in ('FloodPremiumWaitError','FloodWaitError'):
+            delay=max(1,int(getattr(e,'seconds',0)))
+            raise HTTPException(429,f'Telegram cooldown: retry after {delay} seconds',headers={'Retry-After':str(delay)})
+        raise HTTPException(502,'Upload failed; check server logs')
     finally:
         src.unlink(missing_ok=True); dest.unlink(missing_ok=True); upload_slots.release()
 

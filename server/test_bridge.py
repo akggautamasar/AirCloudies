@@ -30,6 +30,36 @@ class Tests(unittest.TestCase):
     def tearDown(self):self.c.__exit__(None,None,None)
     def create(self,name='file.txt',mime='text/plain',parent='root'):
         r=self.c.post('/files',json=dict(name=name,mime=mime,parent=parent),headers=self.h);self.assertEqual(r.status_code,200,r.text);return r.json()['id']
+    def test_retry_same_file_part(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        class FloodPremiumWaitError(Exception):
+            seconds=13
+        class SaveFilePartRequest: pass
+        request=SaveFilePartRequest()
+        call=AsyncMock(side_effect=[FloodPremiumWaitError(),True])
+        with patch.object(main.asyncio,'sleep',new_callable=AsyncMock) as sleep:
+            self.assertTrue(asyncio.run(main.retry_file_part(call,request)))
+            sleep.assert_awaited_once_with(14)
+        self.assertEqual(call.await_count,2)
+        self.assertIs(call.await_args_list[0].args[0],request)
+        self.assertIs(call.await_args_list[1].args[0],request)
+    def test_retry_large_wait_bounded(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        class FloodWaitError(Exception):
+            seconds=3600
+        call=AsyncMock(side_effect=FloodWaitError())
+        with patch.object(main.asyncio,'sleep',new_callable=AsyncMock) as sleep:
+            with self.assertRaises(FloodWaitError): asyncio.run(main.retry_file_part(call,object()))
+            sleep.assert_not_awaited()
+    def test_metadata_failure_does_not_block_upload(self):
+        from unittest.mock import AsyncMock
+        id=self.create()
+        with patch.object(main,'media_caption',new=AsyncMock(side_effect=ValueError('probe failed'))):
+            r=self.c.put('/files/'+id+'/content',content=b'hello'+b'AIR-TGDRIVE-END-1',headers=self.h)
+        self.assertEqual(r.status_code,200,r.text)
+        self.assertIn('Reference: '+id,main.client.captions[r.json()['message']])
     def test_pair_once(self):
         import hashlib,time
         token='a'*64
