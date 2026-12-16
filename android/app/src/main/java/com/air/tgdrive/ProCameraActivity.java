@@ -55,7 +55,7 @@ public class ProCameraActivity extends Activity {
         LinearLayout controls=row();modeButton=button("AUTO",this::toggleManual);add(controls,modeButton);add(controls,button("ISO",this::chooseIso));add(controls,button("Speed",this::chooseSpeed));add(controls,button("Focus",this::chooseFocus));add(controls,button("WB",this::chooseWb));add(controls,button("EV",this::chooseEv));lockButton=button("AE lock",this::toggleLock);add(controls,lockButton);strip(root,controls);
         LinearLayout bottom=row();Button timerButton=button("Timer off",()->{timer=timer==0?3:timer==3?10:0;((Button)bottom.getChildAt(0)).setText(timer==0?"Timer off":timer+" s");});add(bottom,timerButton);
         shutter=button("●",this::timedShot);shutter.setTextSize(35);shutter.setContentDescription("Capture photograph");GradientDrawable circle=new GradientDrawable();circle.setShape(GradientDrawable.OVAL);circle.setColor(0xffeeeeee);shutter.setTextColor(0xffeeeeee);circle.setStroke(dp(3),0xff999999);shutter.setBackground(circle);LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(dp(76),dp(76));p.setMargins(dp(14),dp(8),dp(14),dp(8));bottom.addView(shutter,p);
-        add(bottom,button("Video / classic",()->{if(!busy){startActivity(new Intent(this,CameraActivity.class));}}));root.addView(bottom);setContentView(root);
+        add(bottom,button("Pro video",()->{if(!busy){startActivity(new Intent(this,ProVideoActivity.class).putExtra("camera",id));}}));root.addView(bottom);setContentView(root);
         if(checkSelfPermission(Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{Manifest.permission.CAMERA},1);
         refresh("Starting Camera2…");
     }
