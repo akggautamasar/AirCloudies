@@ -1,0 +1,1 @@
+Original AirTGDrive v0.1 package: Python compilation and four mock Telegram backend tests passed (including real FFmpeg remux). AirCloudies repository import requires CI validation. Android build, physical camera test, live Telegram and Oracle deployment were not performed at the time of import.

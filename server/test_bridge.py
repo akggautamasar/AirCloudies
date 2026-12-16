@@ -1,0 +1,45 @@
+"""Offline tests with a fake Telegram transport; no real account or network needed."""
+import os, sys, tempfile, types, unittest, subprocess, pathlib
+from unittest.mock import patch
+from fastapi.testclient import TestClient
+
+folder=tempfile.TemporaryDirectory()
+os.environ.update(DATA_DIR=folder.name,AIR_ACCESS_KEY='x'*40,TG_API_ID='1',TG_API_HASH='dummy')
+class Channel:
+    broadcast=True; username=None; usernames=[]; creator=True
+class Fake:
+    messages={}; sent=0
+    def __init__(self,*a,**kw): pass
+    def is_connected(self): return True
+    async def is_user_authorized(self): return True
+    async def disconnect(self): pass
+    async def get_entity(self,ch): return Channel()
+    async def upload_file(self,path,file_name): return pathlib.Path(path).read_bytes()
+    async def send_file(self,e,handle,**kwargs):
+        self.sent+=1;self.messages[self.sent]=handle;return types.SimpleNamespace(id=self.sent)
+    async def get_messages(self,ch,ids):return types.SimpleNamespace(media=self.messages[ids])
+    async def delete_messages(self,ch,ids,revoke):
+        for id in ids:self.messages.pop(id,None)
+    async def iter_download(self,media): yield media
+fake=types.ModuleType('telethon');fake.TelegramClient=Fake;fake.utils=types.SimpleNamespace();fake.errors=types.SimpleNamespace();fake.types=types.SimpleNamespace(Channel=Channel,DocumentAttributeFilename=lambda x:x)
+with patch.dict(sys.modules,{'telethon':fake}): import main
+
+class Tests(unittest.TestCase):
+    def setUp(self):
+        self.c=TestClient(main.app);self.c.__enter__();self.h={'Authorization':'Bearer '+'x'*40};main.set_setting('channel',-1001)
+    def tearDown(self):self.c.__exit__(None,None,None)
+    def create(self,name='file.txt',mime='text/plain',parent='root'):
+        r=self.c.post('/files',json=dict(name=name,mime=mime,parent=parent),headers=self.h);self.assertEqual(r.status_code,200,r.text);return r.json()['id']
+    def test_access_control(self):self.assertEqual(self.c.get('/status').status_code,401)
+    def test_roundtrip(self):
+        parent=self.create('Docs','vnd.android.document/directory');id=self.create(parent=parent); data=b'Hello world\x00'
+        r=self.c.put('/files/'+id+'/content',content=data+b'AIR-TGDRIVE-END-1',headers=self.h);self.assertEqual(r.status_code,200,r.text);self.assertEqual(r.json()['size'],len(data));self.assertEqual(self.c.get('/files/'+id+'/content',headers=self.h).content,data)
+        self.assertEqual(self.c.post('/files/'+id+'/rename',json={'name':'renamed.txt'},headers=self.h).json()['name'],'renamed.txt')
+        self.assertEqual(self.c.delete('/files/'+parent,headers=self.h).status_code,409);self.assertEqual(self.c.delete('/files/'+id,headers=self.h).status_code,200);self.assertEqual(self.c.delete('/files/'+parent,headers=self.h).status_code,200)
+    def test_incomplete(self):
+        id=self.create();r=self.c.put('/files/'+id+'/content',content=b'partial data without marker',headers=self.h);self.assertEqual(r.status_code,422);self.assertEqual(self.c.get('/files/'+id,headers=self.h).json()['status'],'failed');self.assertFalse(list(main.STAGE.iterdir()))
+    def test_video(self):
+        path=pathlib.Path(folder.name)/'test.ts'
+        subprocess.run(['ffmpeg','-y','-v','error','-f','lavfi','-i','color=c=black:s=160x120:r=10','-t','1','-c:v','libx264','-f','mpegts',str(path)],check=True)
+        id=self.create('test.mp4','video/mp4');r=self.c.put('/files/'+id+'/content?transport=mpegts',content=path.read_bytes()+b'AIR-TGDRIVE-END-1',headers=self.h);self.assertEqual(r.status_code,200,r.text);data=self.c.get('/files/'+id+'/content',headers=self.h).content;self.assertEqual(data[4:8],b'ftyp');self.assertFalse(list(main.STAGE.iterdir()))
+if __name__=='__main__':unittest.main()

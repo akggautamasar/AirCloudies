@@ -1,0 +1,47 @@
+package com.air.tgdrive;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.util.Base64;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import org.json.*;
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+import javax.crypto.*;
+import javax.crypto.spec.GCMParameterSpec;
+final class Api {
+    final Context ctx; final SharedPreferences prefs;
+    Api(Context c){ctx=c.getApplicationContext(); prefs=ctx.getSharedPreferences("connection",0);}
+    boolean configured(){return !prefs.getString("url", "").isEmpty() && prefs.contains("key");}
+    String url(){return prefs.getString("url", "");}
+    javax.crypto.SecretKey secret() throws Exception {
+        KeyStore ks=KeyStore.getInstance("AndroidKeyStore"); ks.load(null);
+        if(!ks.containsAlias("air-access")) {
+            KeyGenerator kg=KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES,"AndroidKeyStore");
+            kg.init(new KeyGenParameterSpec.Builder("air-access",KeyProperties.PURPOSE_ENCRYPT|KeyProperties.PURPOSE_DECRYPT).setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build()); kg.generateKey();
+        }
+        return (javax.crypto.SecretKey)ks.getKey("air-access",null);
+    }
+    void configure(String url,String key)throws Exception {
+        URI u=new URI(url.trim()); if(!"https".equals(u.getScheme())||u.getHost()==null||u.getUserInfo()!=null||u.getQuery()!=null||u.getFragment()!=null)throw new IOException("Use an HTTPS server URL");
+        if(key.length()<32) throw new IOException("Access key must be at least 32 characters");
+        Cipher c=Cipher.getInstance("AES/GCM/NoPadding"); c.init(Cipher.ENCRYPT_MODE,secret());
+        prefs.edit().putString("url",url.trim().replaceAll("/+$", "")).putString("key",Base64.encodeToString(c.doFinal(key.getBytes(StandardCharsets.UTF_8)),Base64.NO_WRAP)).putString("iv",Base64.encodeToString(c.getIV(),Base64.NO_WRAP)).apply();
+    }
+    String key()throws Exception { Cipher c=Cipher.getInstance("AES/GCM/NoPadding"); c.init(Cipher.DECRYPT_MODE,secret(),new GCMParameterSpec(128,Base64.decode(prefs.getString("iv",""),Base64.NO_WRAP))); return new String(c.doFinal(Base64.decode(prefs.getString("key",""),Base64.NO_WRAP)),StandardCharsets.UTF_8); }
+    HttpURLConnection connect(String method,String path)throws Exception {
+        if(!configured())throw new IOException("Configure server in AirCloudies first");
+        HttpURLConnection c=(HttpURLConnection)new URL(url()+path).openConnection(); c.setInstanceFollowRedirects(false); c.setRequestMethod(method); c.setConnectTimeout(20000); c.setReadTimeout(30000); c.setRequestProperty("Authorization","Bearer "+key()); return c;
+    }
+    static JSONObject obj(String... pairs)throws JSONException {JSONObject j=new JSONObject(); for(int i=0;i<pairs.length;i+=2)j.put(pairs[i],pairs[i+1]); return j;}
+    static void copy(InputStream in,OutputStream out)throws IOException {byte[] b=new byte[65536]; int n; while((n=in.read(b))!=-1)out.write(b,0,n);}
+    static String read(InputStream in)throws IOException {if(in==null)return ""; try(InputStream i=in;ByteArrayOutputStream b=new ByteArrayOutputStream()){copy(i,b);return b.toString("UTF-8");}}
+    static void ensure(HttpURLConnection c)throws IOException {int n=c.getResponseCode(); if(n<200||n>=300)throw new IOException("HTTP "+n+": "+read(c.getErrorStream()));}
+    JSONObject json(String method,String path,JSONObject body)throws Exception {HttpURLConnection c=connect(method,path); try {if(body!=null){c.setDoOutput(true); c.setRequestProperty("Content-Type","application/json"); try(OutputStream o=c.getOutputStream()){o.write(body.toString().getBytes(StandardCharsets.UTF_8));}} ensure(c);return new JSONObject(read(c.getInputStream()));}finally{c.disconnect();}}
+    JSONObject create(String name,String mime,String parent)throws Exception{return json("POST","/files",obj("name",name,"mime",mime,"parent",parent));}
+    JSONObject upload(String id,InputStream in,boolean video)throws Exception {return upload(id,in,video,()->true);}
+    JSONObject upload(String id,InputStream in,boolean video,java.util.function.BooleanSupplier complete)throws Exception {HttpURLConnection c=connect("PUT","/files/"+id+"/content?transport="+(video?"mpegts":"raw"));try{c.setReadTimeout(45*60*1000);c.setDoOutput(true);c.setChunkedStreamingMode(65536);c.setRequestProperty("Content-Type","application/octet-stream");try(OutputStream out=c.getOutputStream()){copy(in,out);if(complete.getAsBoolean())out.write("AIR-TGDRIVE-END-1".getBytes(StandardCharsets.US_ASCII));}ensure(c);return new JSONObject(read(c.getInputStream()));}finally{c.disconnect();}}
+    void download(String id,OutputStream out)throws Exception {HttpURLConnection c=connect("GET","/files/"+id+"/content");try{ensure(c);try(InputStream in=c.getInputStream()){copy(in,out);}}finally{c.disconnect();}}
+}

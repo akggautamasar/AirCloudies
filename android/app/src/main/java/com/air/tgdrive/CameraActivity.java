@@ -1,0 +1,39 @@
+package com.air.tgdrive;
+import android.Manifest;
+import android.app.Activity;
+import android.content.pm.PackageManager;
+import android.hardware.Camera;
+import android.media.MediaRecorder;
+import android.media.CamcorderProfile;
+import android.os.*;
+import android.view.*;
+import android.widget.*;
+import org.json.JSONObject;
+import java.io.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+@SuppressWarnings("deprecation")
+public class CameraActivity extends Activity implements SurfaceHolder.Callback {
+    Api api; Camera camera; MediaRecorder recorder; SurfaceView preview; SurfaceHolder holder; TextView status; Button photo,video; ParcelFileDescriptor writer; boolean recording=false,busy=false,visible=false; AtomicBoolean finalized; int cameraId=-1; ExecutorService pool=Executors.newSingleThreadExecutor();
+    @Override public void onCreate(Bundle state){super.onCreate(state);api=new Api(this);LinearLayout root=new LinearLayout(this);root.setOrientation(1);preview=new SurfaceView(this);root.addView(preview,new LinearLayout.LayoutParams(-1,0,1));status=new TextView(this);status.setText("Cloud camera · landscape · internet required");root.addView(status);LinearLayout controls=new LinearLayout(this);photo=new Button(this);photo.setText("Take photo");video=new Button(this);video.setText("Record video");Button back=new Button(this);back.setText("Close");controls.addView(photo,new LinearLayout.LayoutParams(0,-2,1));controls.addView(video,new LinearLayout.LayoutParams(0,-2,1));controls.addView(back);root.addView(controls);setContentView(root);holder=preview.getHolder();holder.addCallback(this);photo.setOnClickListener(v->capture());video.setOnClickListener(v->{if(recording)stopVideo();else beginVideo();});back.setOnClickListener(v->finish());controls();if(checkSelfPermission(Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED||checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{Manifest.permission.CAMERA,Manifest.permission.RECORD_AUDIO},7);}
+    @Override protected void onResume(){super.onResume();visible=true;if(holder.getSurface().isValid())openCamera();}
+    @Override protected void onPause(){visible=false;if(recording)stopVideo();releaseCamera();super.onPause();}
+    @Override public void onRequestPermissionsResult(int r,String[] p,int[] g){super.onRequestPermissionsResult(r,p,g);if(holder.getSurface().isValid())openCamera();}
+    @Override public void surfaceCreated(SurfaceHolder h){openCamera();}
+    @Override public void surfaceChanged(SurfaceHolder h,int fmt,int w,int height){}
+    @Override public void surfaceDestroyed(SurfaceHolder h){if(recording)stopVideo();releaseCamera();}
+    void controls(){photo.setEnabled(camera!=null&&!busy&&!recording&&api.configured());video.setEnabled(recording||(camera!=null&&!busy&&api.configured()));video.setText(recording?"Stop & save":"Record video");}
+    void show(String s){status.setText(s);controls();}
+    void openCamera(){if(!visible||camera!=null||checkSelfPermission(Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED)return;try{Camera.CameraInfo info=new Camera.CameraInfo();for(int i=0;i<Camera.getNumberOfCameras();i++){Camera.getCameraInfo(i,info);if(info.facing==Camera.CameraInfo.CAMERA_FACING_BACK){cameraId=i;break;}}if(cameraId<0)cameraId=0;camera=Camera.open(cameraId);camera.setPreviewDisplay(holder);Camera.getCameraInfo(cameraId,info);int degrees=getWindowManager().getDefaultDisplay().getRotation()==Surface.ROTATION_270?270:90;int orientation=(info.orientation-degrees+360)%360;camera.setDisplayOrientation(orientation);Camera.Parameters p=camera.getParameters();p.setRotation(orientation);camera.setParameters(p);camera.startPreview();show(api.configured()?"Ready · original-quality photo / HD video":"Connect server in the main screen first");}catch(Exception e){releaseCamera();show("Camera unavailable: "+e.getMessage());}}
+    void releaseCamera(){if(camera!=null){try{camera.release();}catch(Exception ignored){}camera=null;}controls();}
+    void complete(String msg){runOnUiThread(()->{busy=false;show(msg);});}
+    void capture(){if(camera==null||busy)return;busy=true;show("Capturing in memory…");try{camera.takePicture(null,null,(bytes,c)->{try{c.startPreview();}catch(Exception ignored){}show("Uploading photo…");pool.execute(()->{try{String name="PHOTO_"+System.currentTimeMillis()+".jpg";JSONObject j=api.create(name,"image/jpeg","root");api.upload(j.getString("id"),new ByteArrayInputStream(bytes),false);complete("Saved to Telegram: "+name);}catch(Exception e){complete("Photo upload failed; no local copy: "+e.getMessage());}});});}catch(Exception e){busy=false;show("Capture failed: "+e.getMessage());}}
+    void beginVideo(){if(camera==null||busy)return;if(checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED){requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},7);return;}busy=true;show("Preparing cloud recording…");pool.execute(()->{try{String name="VIDEO_"+System.currentTimeMillis()+".mp4";String id=api.create(name,"video/mp4","root").getString("id");runOnUiThread(()->startRecorder(id,name));}catch(Exception e){complete("Cannot prepare upload: "+e.getMessage());}});}
+    void startRecorder(String id,String name){if(!visible||camera==null){complete("Camera closed before recording");return;}try{ParcelFileDescriptor[] p=ParcelFileDescriptor.createPipe();writer=p[1];finalized=new AtomicBoolean(false);AtomicBoolean done=finalized;ParcelFileDescriptor input=p[0];
+        pool.execute(()->{try(InputStream in=new ParcelFileDescriptor.AutoCloseInputStream(input)){api.upload(id,in,true,done::get);complete("Saved to Telegram: "+name);}catch(Exception e){runOnUiThread(()->{if(recording)abortVideo("Network failure");busy=false;show("Video upload failed; no local copy: "+e.getMessage());});}});
+        camera.unlock();recorder=new MediaRecorder();recorder.setCamera(camera);recorder.setAudioSource(MediaRecorder.AudioSource.CAMCORDER);recorder.setVideoSource(MediaRecorder.VideoSource.CAMERA);recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_2_TS);int quality=CamcorderProfile.hasProfile(cameraId,CamcorderProfile.QUALITY_720P)?CamcorderProfile.QUALITY_720P:CamcorderProfile.QUALITY_LOW;CamcorderProfile profile=CamcorderProfile.get(cameraId,quality);recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264);recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);recorder.setVideoSize(profile.videoFrameWidth,profile.videoFrameHeight);recorder.setVideoFrameRate(Math.min(profile.videoFrameRate,30));recorder.setVideoEncodingBitRate(Math.min(profile.videoBitRate,4_000_000));recorder.setAudioSamplingRate(44100);recorder.setAudioChannels(1);recorder.setAudioEncodingBitRate(96000);recorder.setPreviewDisplay(holder.getSurface());recorder.setOutputFile(writer.getFileDescriptor());recorder.setOnErrorListener((r,w,e)->abortVideo("Recorder error; upload will be rejected"));recorder.prepare();recorder.start();recording=true;show("● Recording to cloud · keep app open and connected");
+    }catch(Exception e){abortVideo("This device could not stream MPEG-TS: "+e.getMessage());}}
+    void closeRecorder(){if(recorder!=null){try{recorder.release();}catch(Exception ignored){}recorder=null;}if(writer!=null){try{writer.close();}catch(IOException ignored){}writer=null;}if(camera!=null){try{camera.lock();camera.startPreview();}catch(Exception ignored){releaseCamera();if(visible)openCamera();}}recording=false;}
+    void abortVideo(String message){if(finalized!=null)finalized.set(false);closeRecorder();show(message);}
+    void stopVideo(){if(!recording)return;try{recorder.stop();finalized.set(true);show("Finalizing video on Oracle / Telegram…");}catch(Exception e){finalized.set(false);show("Recording incomplete; server will reject it");}finally{closeRecorder();controls();}}
+}
