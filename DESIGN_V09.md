@@ -1,0 +1,2 @@
+# AirCloudies 0.9 visual refresh
+Indigo/violet identity, mint and rose accents, adaptive launcher icon, native home dashboard, bottom navigation, real cloud library with folder browsing, search/filter, file metadata, rename/delete, import, settings, branded login. Existing Pro/classic camera and four login flows retained. Library uses existing backend and system viewers, not local thumbnails or disk caching. No backend migration. UI and device tests pending.
