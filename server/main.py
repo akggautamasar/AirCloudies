@@ -1,4 +1,5 @@
-import os, secrets, sqlite3, tempfile, time, uuid, asyncio, logging, hashlib, re
+import os, secrets, sqlite3, tempfile, time, uuid, asyncio, logging, hashlib, re, json
+from datetime import datetime, timezone
 from pathlib import Path
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request, Depends
@@ -15,6 +16,8 @@ DB = sqlite3.connect(DATA/'index.sqlite', check_same_thread=False); DB.row_facto
 DB.executescript('''CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY,v TEXT);
 CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY,parent TEXT,name TEXT,mime TEXT,size INTEGER DEFAULT 0,status TEXT,channel INTEGER,message INTEGER,updated INTEGER,error TEXT DEFAULT '');
 UPDATE files SET status='failed',error='Server restarted before confirmation' WHERE status='uploading';'''); DB.commit()
+if 'captured_at' not in {r[1] for r in DB.execute('PRAGMA table_info(files)')}:
+    DB.execute('ALTER TABLE files ADD COLUMN captured_at TEXT'); DB.commit()
 client = None; auth_lock=asyncio.Lock(); pending={}; upload_slots=asyncio.Semaphore(2)
 
 def setting(k):
@@ -73,7 +76,7 @@ class Phone(BaseModel): phone:str
 class Code(BaseModel): code:str
 class Password(BaseModel): password:str
 class Channel(BaseModel): channel:int
-class New(BaseModel): name:str; mime:str='application/octet-stream'; parent:str='root'
+class New(BaseModel): name:str; mime:str='application/octet-stream'; parent:str='root'; captured_at:str|None=None
 class Name(BaseModel): name:str
 
 @app.get('/status')
@@ -138,7 +141,14 @@ async def create(b:New):
     if b.parent!='root' and record(b.parent)['status']!='folder': raise HTTPException(400,'Not a folder')
     name=validate_name(b.name); id=uuid.uuid4().hex
     state='folder' if b.mime=='vnd.android.document/directory' else 'pending'
-    DB.execute('INSERT INTO files(id,parent,name,mime,status,channel,updated) VALUES(?,?,?,?,?,?,?)',(id,b.parent,name,b.mime,state,int(ch),int(time.time()*1000))); DB.commit(); return record(id)
+    captured=None
+    if b.captured_at:
+        try:
+            dt=datetime.fromisoformat(b.captured_at)
+            if dt.tzinfo is None: raise ValueError()
+            captured=dt.isoformat(timespec='milliseconds')
+        except (ValueError,OverflowError): raise HTTPException(400,'Invalid capture timestamp')
+    DB.execute('INSERT INTO files(id,parent,name,mime,status,channel,updated,captured_at) VALUES(?,?,?,?,?,?,?,?)',(id,b.parent,name,b.mime,state,int(ch),int(time.time()*1000),captured)); DB.commit(); return record(id)
 
 @app.get('/files')
 async def listing(parent:str='root'):
@@ -160,8 +170,35 @@ async def remove(id:str):
         c=await authorized(); await c.delete_messages(r['channel'],[r['message']],revoke=True)
     DB.execute('DELETE FROM files WHERE id=?',(id,)); DB.commit(); return {'ok':True}
 
+async def media_caption(r,path,size,rotation=0):
+    mime=r['mime']; kind='Photo' if mime.startswith('image/') else 'Video' if mime.startswith('video/') else 'File'
+    lines=['AirCloudies | '+kind, r['name']]
+    if r.get('captured_at'):
+        dt=datetime.fromisoformat(r['captured_at'])
+        lines.append('Captured: '+dt.strftime('%d %b %Y, %I:%M:%S %p UTC%z'))
+    else:
+        lines.append('Uploaded: '+datetime.now(timezone.utc).strftime('%d %b %Y, %H:%M:%S UTC'))
+    lines.extend(['Size: '+(f'{size/1048576:.2f} MiB' if size>=1048576 else f'{size/1024:.1f} KiB'),'Type: '+mime])
+    if kind in ('Photo','Video'):
+        try:
+            p=await asyncio.create_subprocess_exec('ffprobe','-v','error','-select_streams','v:0','-show_entries','stream=width,height:format=duration','-of','json',str(path),stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL)
+            try: out,_=await asyncio.wait_for(p.communicate(),timeout=10)
+            except asyncio.TimeoutError:
+                p.kill();await p.wait();raise
+            if p.returncode==0:
+                info=json.loads(out); stream=(info.get('streams') or [{}])[0];w,h=stream.get('width'),stream.get('height')
+                if w and h:
+                    if rotation in (90,270): w,h=h,w
+                    lines.append(('Display resolution: ' if kind=='Video' else 'Image dimensions: ')+f'{w} × {h}')
+                if kind=='Video' and info.get('format',{}).get('duration') not in (None,'N/A'):
+                    seconds=round(float(info['format']['duration'])); lines.append(f'Duration: {seconds//60}:{seconds%60:02d}')
+        except (OSError,ValueError,OverflowError,asyncio.TimeoutError): pass
+    lines.append('Reference: '+r['id'])
+    return '\n'.join(lines)
+
 @app.put('/files/{id}/content')
-async def upload(id:str, req:Request, transport:str='raw'):
+async def upload(id:str, req:Request, transport:str='raw', rotation:int=0):
+    if rotation not in (0,90,180,270): raise HTTPException(400,'Invalid video rotation')
     if transport not in ('raw','mpegts'): raise HTTPException(400,'Unknown transport')
     c=await authorized(); r=record(id)
     if r['status'] not in ('pending','failed'): raise HTTPException(409,'File not writable')
@@ -183,7 +220,8 @@ async def upload(id:str, req:Request, transport:str='raw'):
         size-=len(marker)
         path=src
         if transport=='mpegts':
-            p=await asyncio.create_subprocess_exec('ffmpeg','-nostdin','-v','error','-y','-f','mpegts','-i',str(src),'-map','0:v:0','-map','0:a:0?','-c','copy','-movflags','+faststart',str(dest),stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.DEVNULL)
+            rotation_args=['-display_rotation:v:0',str(-rotation)] if rotation else []
+            p=await asyncio.create_subprocess_exec('ffmpeg','-nostdin','-v','error','-y','-f','mpegts',*rotation_args,'-i',str(src),'-map','0:v:0','-map','0:a:0?','-c','copy','-movflags','+faststart',str(dest),stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.DEVNULL)
             try: result=await asyncio.wait_for(p.wait(),timeout=300)
             except asyncio.TimeoutError:
                 p.kill(); await p.wait(); raise HTTPException(422,'Video conversion timed out')
@@ -193,7 +231,8 @@ async def upload(id:str, req:Request, transport:str='raw'):
         e=await c.get_entity(r['channel'])
         if not private_writable(e): raise HTTPException(409,'Destination is no longer private or writable')
         handle=await c.upload_file(str(path),file_name=r['name'])
-        msg=await c.send_file(e,handle,force_document=True,mime_type=r['mime'],caption='AirCloudies '+id,attributes=[types.DocumentAttributeFilename(r['name'])])
+        caption=await media_caption(r,path,size,rotation)
+        msg=await c.send_file(e,handle,force_document=True,mime_type=r['mime'],caption=caption,parse_mode=None,attributes=[types.DocumentAttributeFilename(r['name'])])
         change(id,status='ready',size=size,message=msg.id,error=''); return record(id)
     except BaseException as e:
         change(id,status='failed',error=str(e.detail) if isinstance(e,HTTPException) else type(e).__name__)

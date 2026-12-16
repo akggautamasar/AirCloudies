@@ -8,7 +8,7 @@ os.environ.update(DATA_DIR=folder.name,AIR_ACCESS_KEY='x'*40,TG_API_ID='1',TG_AP
 class Channel:
     broadcast=True; username=None; usernames=[]; creator=True
 class Fake:
-    messages={}; sent=0
+    messages={}; captions={}; sent=0
     def __init__(self,*a,**kw): pass
     def is_connected(self): return True
     async def is_user_authorized(self): return True
@@ -16,7 +16,7 @@ class Fake:
     async def get_entity(self,ch): return Channel()
     async def upload_file(self,path,file_name): return pathlib.Path(path).read_bytes()
     async def send_file(self,e,handle,**kwargs):
-        self.sent+=1;self.messages[self.sent]=handle;return types.SimpleNamespace(id=self.sent)
+        self.sent+=1;self.messages[self.sent]=handle;self.captions[self.sent]=kwargs.get('caption');return types.SimpleNamespace(id=self.sent)
     async def get_messages(self,ch,ids):return types.SimpleNamespace(media=self.messages[ids])
     async def delete_messages(self,ch,ids,revoke):
         for id in ids:self.messages.pop(id,None)
@@ -47,8 +47,17 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.c.delete('/files/'+parent,headers=self.h).status_code,409);self.assertEqual(self.c.delete('/files/'+id,headers=self.h).status_code,200);self.assertEqual(self.c.delete('/files/'+parent,headers=self.h).status_code,200)
     def test_incomplete(self):
         id=self.create();r=self.c.put('/files/'+id+'/content',content=b'partial data without marker',headers=self.h);self.assertEqual(r.status_code,422);self.assertEqual(self.c.get('/files/'+id,headers=self.h).json()['status'],'failed');self.assertFalse(list(main.STAGE.iterdir()))
+    def test_capture_caption(self):
+        response=self.c.post('/files',json={'name':'PHOTO_2026-12-16_10-57-00-000.jpg','mime':'image/jpeg','captured_at':'2026-12-16T10:57:00+05:30'},headers=self.h)
+        self.assertEqual(response.status_code,200,response.text);id=response.json()['id']
+        r=self.c.put('/files/'+id+'/content',content=b'fake photo'+b'AIR-TGDRIVE-END-1',headers=self.h);self.assertEqual(r.status_code,200,r.text)
+        caption=main.client.captions[r.json()['message']]
+        self.assertIn('16 Dec 2026, 10:57:00 AM UTC+0530',caption);self.assertIn('AirCloudies | Photo',caption);self.assertIn('Size:',caption)
     def test_video(self):
         path=pathlib.Path(folder.name)/'test.ts'
         subprocess.run(['ffmpeg','-y','-v','error','-f','lavfi','-i','color=c=black:s=160x120:r=10','-t','1','-c:v','libx264','-f','mpegts',str(path)],check=True)
         id=self.create('test.mp4','video/mp4');r=self.c.put('/files/'+id+'/content?transport=mpegts',content=path.read_bytes()+b'AIR-TGDRIVE-END-1',headers=self.h);self.assertEqual(r.status_code,200,r.text);data=self.c.get('/files/'+id+'/content',headers=self.h).content;self.assertEqual(data[4:8],b'ftyp');self.assertFalse(list(main.STAGE.iterdir()))
+        id=self.create('portrait.mp4','video/mp4');r=self.c.put('/files/'+id+'/content?transport=mpegts&rotation=90',content=path.read_bytes()+b'AIR-TGDRIVE-END-1',headers=self.h);self.assertEqual(r.status_code,200,r.text)
+        out=pathlib.Path(folder.name)/'portrait.mp4';out.write_bytes(self.c.get('/files/'+id+'/content',headers=self.h).content)
+        result=subprocess.check_output(['ffprobe','-v','error','-select_streams','v:0','-show_entries','stream_side_data=rotation','-of','json',str(out)]).decode();self.assertIn('-90',result);self.assertIn('120 × 160',main.client.captions[r.json()['message']])
 if __name__=='__main__':unittest.main()
