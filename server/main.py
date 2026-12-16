@@ -30,6 +30,11 @@ if 'owner' not in {r[1] for r in DB.execute('PRAGMA table_info(files)')}:
 DB.executescript("""CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, created INTEGER NOT NULL, state TEXT NOT NULL, telegram_id INTEGER);
 CREATE INDEX IF NOT EXISTS files_owner_parent ON files(owner,parent);
 CREATE TABLE IF NOT EXISTS login_rate(k TEXT PRIMARY KEY, until INTEGER NOT NULL);"""); DB.commit()
+if 'imported_session' not in {r[1] for r in DB.execute('PRAGMA table_info(accounts)')}:
+    DB.execute("ALTER TABLE accounts ADD COLUMN imported_session INTEGER NOT NULL DEFAULT 0"); DB.commit()
+if 'session_fingerprint' not in {r[1] for r in DB.execute('PRAGMA table_info(accounts)')}:
+    DB.execute("ALTER TABLE accounts ADD COLUMN session_fingerprint TEXT"); DB.commit()
+DB.execute("CREATE UNIQUE INDEX IF NOT EXISTS imported_auth_key ON accounts(session_fingerprint) WHERE session_fingerprint IS NOT NULL"); DB.commit()
 TENANT=ContextVar('tenant',default='owner')
 ACCOUNTS=DATA/'accounts'; ACCOUNTS.mkdir(exist_ok=True)
 PUBLIC_LOGIN=os.environ.get('AIR_PUBLIC_LOGIN','0')=='1'
@@ -78,7 +83,7 @@ async def check(req: Request):
             if not row or row['state']=='revoked': raise HTTPException(401,'Invalid access key')
             if row['state']=='pending':
                 if int(time.time())-row['created']>600: raise HTTPException(401,'Login expired; start again')
-                if path not in ('/auth/phone','/auth/code','/auth/password','/auth/qr','/auth/qr/status','/auth/cancel','/status'): raise HTTPException(403,'Complete Telegram login first')
+                if path not in ('/auth/phone','/auth/code','/auth/password','/auth/qr','/auth/qr/status','/auth/session','/auth/cancel','/status'): raise HTTPException(403,'Complete Telegram login first')
             token=TENANT.set(row['id'])
     try: yield
     finally: TENANT.reset(token)
@@ -141,6 +146,8 @@ async def discard_pending(who):
         task.cancel()
         try: await task
         except asyncio.CancelledError: pass
+    row=DB.execute('SELECT imported_session FROM accounts WHERE id=?',(who,)).fetchone()
+    imported=bool(row and row['imported_session'])
     c=clients.pop(who,None)
     if not c and (ACCOUNTS/who/'telegram.session').exists():
         try:
@@ -151,7 +158,7 @@ async def discard_pending(who):
         except Exception: c=None
     if c:
         try:
-            if await c.is_user_authorized(): await c.log_out()
+            if not imported and await c.is_user_authorized(): await c.log_out()
             else: await c.disconnect()
         except Exception:
             try: await c.disconnect()
@@ -213,7 +220,7 @@ async def start_qr():
     if tenant()=='owner' or account_active(): raise HTTPException(409,'Start a new account first')
     async with login_lock():
         who=tenant();p=login_pending()
-        if p.get('method')=='phone': raise HTTPException(409,'Start a fresh login to change method')
+        if p.get('method') in ('phone','session'): raise HTTPException(409,'Start a fresh login to change method')
         existing=qr_tasks.get(who)
         if existing and not existing.done(): raise HTTPException(409,'QR login already pending')
         if p.get('sent',0)>time.monotonic()-5: raise HTTPException(429,'Wait before refreshing QR')
@@ -245,6 +252,92 @@ async def cancel_login():
         await discard_pending(tenant())
     return {'ok':True}
 
+
+# Known production Telegram endpoints. Never connect to a host or port supplied by a session string.
+TELEGRAM_DCS={1:'149.154.175.53',2:'149.154.167.51',3:'149.154.175.100',4:'149.154.167.91',5:'91.108.56.130'}
+
+def parse_imported_session(value):
+    from telethon.sessions import StringSession
+    if not isinstance(value,str) or not re.fullmatch(r'1[A-Za-z0-9_-]{340,420}={0,2}',value.strip()):
+        raise ValueError('Invalid session format')
+    session=StringSession(value.strip())
+    if session.dc_id not in TELEGRAM_DCS or not session.auth_key or len(session.auth_key.key)!=256:
+        raise ValueError('Invalid session data')
+    return session
+
+def existing_auth_fingerprint(path):
+    # Read only an existing local authorization, without connecting or exposing it.
+    if not path.is_file(): return None
+    try:
+        with sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=1) as db:
+            row=db.execute('SELECT auth_key FROM sessions LIMIT 1').fetchone()
+            return hashlib.sha256(row[0]).hexdigest() if row and row[0] else None
+    except sqlite3.Error:
+        raise HTTPException(503,'Session storage is busy; retry later')
+
+async def open_imported_session(session,who):
+    from telethon.sessions import SQLiteSession
+    folder=ACCOUNTS/who;folder.mkdir(exist_ok=True)
+    disk=SQLiteSession(str(folder/'telegram'))
+    try:
+        disk.set_dc(session.dc_id,TELEGRAM_DCS[session.dc_id],443)
+        disk.auth_key=session.auth_key;disk.save()
+    finally: disk.close()
+    c=await tg()
+    if not await c.is_user_authorized(): raise HTTPException(400,'Session is invalid or revoked')
+    me=await c.get_me()
+    if not me or getattr(me,'bot',False): raise HTTPException(400,'A personal Telegram user session is required')
+    return c
+
+@app.post('/auth/session')
+async def import_session(req:Request):
+    if tenant()=='owner' or account_active(): raise HTTPException(409,'Start a new account first')
+    if not PUBLIC_LOGIN: raise HTTPException(403,'New account registration is disabled')
+    # Parse without Pydantic input echo or any secret-bearing error.
+    body=bytearray()
+    async for chunk in req.stream():
+        if len(body)+len(chunk)>2048: raise HTTPException(413,'Session request too large')
+        body.extend(chunk)
+    try:
+        payload=json.loads(body)
+        if not isinstance(payload,dict) or payload.get('consent') is not True:
+            raise ValueError('Consent required')
+        session=parse_imported_session(payload.get('session'))
+    except Exception: raise HTTPException(400,'Provide your own valid Telethon StringSession and confirm consent')
+    finally: body.clear()
+    who=tenant()
+    async with login_lock():
+        row=account_row()
+        if not row or row['state']!='pending' or int(time.time())-row['created']>600: raise HTTPException(409,'Login expired')
+        p=login_pending()
+        if p.get('method'): raise HTTPException(409,'Start a fresh login attempt')
+        rate('session-import:'+who,10)
+        fingerprint=hashlib.sha256(session.auth_key.key).hexdigest()
+        # Reserve imported keys atomically and avoid copying a session already used by this server.
+        if existing_auth_fingerprint(DATA/'telegram.session')==fingerprint:
+            raise HTTPException(409,'Session already connected; use your AirCloudies device key')
+        for path in ACCOUNTS.glob('*/telegram.session'):
+            if path.parent.name!=who and existing_auth_fingerprint(path)==fingerprint:
+                raise HTTPException(409,'Session already connected; use your AirCloudies device key')
+        try:
+            DB.execute("UPDATE accounts SET imported_session=1,session_fingerprint=? WHERE id=? AND state='pending'",(fingerprint,who)); DB.commit()
+        except sqlite3.IntegrityError: raise HTTPException(409,'Session already connected; use your AirCloudies device key')
+        p['method']='session'
+        try:
+            old=clients.pop(who,None)
+            if old: await old.disconnect()
+            shutil.rmtree(ACCOUNTS/who,ignore_errors=True)
+            c=await asyncio.wait_for(open_imported_session(session,who),timeout=25)
+            await activate(c)
+            p.clear()
+            return {'state':'ready'}
+        except asyncio.CancelledError:
+            await discard_pending(who);raise
+        except Exception:
+            # Never revoke the caller's pre-existing Telegram authorization on an import failure.
+            await discard_pending(who)
+            raise HTTPException(400,'Session could not be connected. Check that it is valid and not in use elsewhere.')
+
 class Phone(BaseModel): phone:str
 class Code(BaseModel): code:str
 class Password(BaseModel): password:str
@@ -260,7 +353,7 @@ async def status():
 async def phone(b:Phone):
     async with login_lock():
         pending=login_pending()
-        if pending.get('method')=='qr': raise HTTPException(409,'Start a fresh login to change method')
+        if pending.get('method') in ('qr','session'): raise HTTPException(409,'Start a fresh login to change method')
         if not re.fullmatch(r'\+[1-9][0-9]{6,14}',b.phone): raise HTTPException(400,'Use international phone format')
         c=await tg()
         if await c.is_user_authorized(): raise HTTPException(409,'Already signed in')

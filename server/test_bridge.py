@@ -124,6 +124,28 @@ class Tests(unittest.TestCase):
             time.sleep(.2)
         self.assertEqual(state['status'],'ready',str(state));self.assertEqual(state['channel'],-1003)
         self.assertEqual(self.c.get('/files/'+id+'/content',headers=self.h).status_code,404)
+    def test_session_import_access_and_consent(self):
+        import hashlib,uuid,time
+        key='pending-'+uuid.uuid4().hex;who=uuid.uuid4().hex
+        main.DB.execute("INSERT INTO accounts(id,token_hash,created,state) VALUES(?,?,?,?)",(who,hashlib.sha256(key.encode()).hexdigest(),int(time.time()),'pending'));main.DB.commit()
+        h={'Authorization':'Bearer '+key}
+        with patch.object(main,'PUBLIC_LOGIN',True):
+            self.assertEqual(self.c.post('/auth/session',json={}).status_code,401)
+            self.assertEqual(self.c.post('/auth/session',headers=self.h,json={}).status_code,409)
+            secret='not-a-real-session'
+            r=self.c.post('/auth/session',headers=h,json={'session':secret,'consent':False})
+            self.assertEqual(r.status_code,400);self.assertNotIn(secret,r.text)
+            r=self.c.post('/auth/session',headers=h,json={'session':secret,'consent':True})
+            self.assertEqual(r.status_code,400);self.assertNotIn(secret,r.text)
+            self.assertEqual(self.c.get('/files',headers=h).status_code,403)
+            from unittest.mock import AsyncMock
+            session=types.SimpleNamespace(auth_key=types.SimpleNamespace(key=b'a'*256),dc_id=2)
+            client=types.SimpleNamespace(get_me=AsyncMock(return_value=types.SimpleNamespace(id=100,bot=False)))
+            with patch.object(main,'parse_imported_session',return_value=session),patch.object(main,'open_imported_session',new=AsyncMock(return_value=client)):
+                r=self.c.post('/auth/session',headers=h,json={'session':'fake','consent':True})
+                self.assertEqual(r.status_code,200,r.text);self.assertEqual(r.json(),{'state':'ready'})
+            self.assertEqual(main.DB.execute('SELECT state FROM accounts WHERE id=?',(who,)).fetchone()[0],'active')
+            self.assertEqual(self.c.post('/auth/session',headers=h,json={}).status_code,409)
     def test_pending_account_restricted(self):
         import hashlib,uuid,time
         key='pending-'+uuid.uuid4().hex;who=uuid.uuid4().hex
